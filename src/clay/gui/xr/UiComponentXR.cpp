@@ -7,10 +7,8 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
-// third party
-#include <android/asset_manager.h>
-#include <android/imagedecoder.h>
 // clay
+#include "clay/utils/android/AndroidAssets.h"
 #include "clay/graphics/xr/PanelRenderTargetXR.h"
 #include "clay/gui/desktop/UiBridge.h"
 #include "clay/utils/common/Logger.h"
@@ -29,47 +27,15 @@ bool gAvailable = false;
 bool gActive = true;
 std::chrono::steady_clock::time_point gStart;
 
-utils::ImageData decodeAsset(AAssetManager* assets, const std::string& path) {
-    const std::unique_ptr<AAsset, void (*)(AAsset*)> asset(
-        AAssetManager_open(assets, path.c_str(), AASSET_MODE_STREAMING), &AAsset_close);
-    if (!asset) throw std::runtime_error("no such asset: " + path);
-    AImageDecoder* rawDecoder = nullptr;
-    if (AImageDecoder_createFromAAsset(asset.get(), &rawDecoder) != ANDROID_IMAGE_DECODER_SUCCESS) {
-        throw std::runtime_error("cannot decode: " + path);
-    }
-    const std::unique_ptr<AImageDecoder, void (*)(AImageDecoder*)> decoder(rawDecoder, &AImageDecoder_delete);
-    AImageDecoder_setAndroidBitmapFormat(decoder.get(), ANDROID_BITMAP_FORMAT_RGBA_8888);
-    const AImageDecoderHeaderInfo* info = AImageDecoder_getHeaderInfo(decoder.get());
-    utils::ImageData img{};
-    img.width = AImageDecoderHeaderInfo_getWidth(info);
-    img.height = AImageDecoderHeaderInfo_getHeight(info);
-    img.channels = 4;
-    const size_t stride = static_cast<size_t>(img.width) * 4;
-    const size_t size = stride * static_cast<size_t>(img.height);
-    img.pixels = std::make_unique<unsigned char[]>(size);
-    if (AImageDecoder_decodeImage(decoder.get(), img.pixels.get(), stride, size) != ANDROID_IMAGE_DECODER_SUCCESS) {
-        throw std::runtime_error("decode failed: " + path);
-    }
-    return img;
-}
-
 } // namespace
 
 bool UiComponentXR::initialize(android_app* app, BaseGraphicsContext* graphics, const char* uiRoot,
                                uint32_t width, uint32_t height) {
     if (gAvailable) return true;
     AAssetManager* assets = app->activity->assetManager;
-    // Fonts: the files in an asset folder.
-    uibridge::setFileLister([assets](const std::string& dir) {
-        std::vector<std::string> out;
-        if (AAssetDir* d = AAssetManager_openDir(assets, dir.c_str())) {
-            while (const char* name = AAssetDir_getNextFileName(d)) out.push_back(dir + "/" + name);
-            AAssetDir_close(d);
-        }
-        return out;
-    });
-    // <img> sources: decoded from the assets as RGBA.
-    uibridge::setImageLoader([assets](const std::string& path) { return decodeAsset(assets, path); });
+    // Fonts: the files in an asset folder. <img> sources: decoded from the assets as RGBA.
+    uibridge::setFileLister([assets](const std::string& dir) { return android::listAssetDir(assets, dir); });
+    uibridge::setImageLoader([assets](const std::string& path) { return android::loadAssetImage(assets, path); });
 
     if (!uibridge::init(graphics, uiRoot)) {
         LOG_W("UiComponentXR: RmlUi not available (engine built without CLAY_ENABLE_RMLUI?)");

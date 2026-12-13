@@ -26,19 +26,12 @@ public:
         vk::DescriptorType descriptorType;
     };
 
-    // TODO this could be used to tell the material to make its own uniforms
-    struct BufferCreateInfo {
-        vk::BufferUsageFlags usage;
-        size_t stride;
-        size_t size;
-        vk::ShaderStageFlags stageFlags;
-        vk::DescriptorType descriptorType;
-        uint32_t binding;
-    };
-
     struct MaterialConfig {
         BaseGraphicsContext& graphicsContext;
-        PipelineResource& pipelineResource; // TODO i think this should be a resource handle?
+        // A reference, not a Handle: a material is built straight from the pipeline and has
+        // no access to Resources. It stays valid for as long as the PipelineResource lives -
+        // Resources never moves its resources (the pools are deques).
+        PipelineResource& pipelineResource;
 
         std::vector<BufferBindingInfo> bufferBindings;
         std::vector<ImageBindingInfo> imageBindings;
@@ -55,8 +48,8 @@ public:
 
     ~Material();
 
-    // TODO rename to bind (same for mesh)
-    void bindMaterial(vk::CommandBuffer cmdBuffer) const;
+    // Binds the pipeline and this material's descriptor set.
+    void bind(vk::CommandBuffer cmdBuffer) const;
 
     void pushConstants(vk::CommandBuffer cmdBuffer, const void* data, uint32_t size, vk::ShaderStageFlags stageFlags) const;
 
@@ -91,12 +84,10 @@ private:
     void createDescriptorSet(const MaterialConfig& config);
 
     BaseGraphicsContext& mGraphicsContext_;
-    PipelineResource& mPipelineResource_; // TODO i think this should be a handle?
+    PipelineResource& mPipelineResource_; // see MaterialConfig::pipelineResource
     vk::DescriptorSet mDescriptorSet_;
     clay::Handle<Material> mInstancedVariant_{};
     bool mHasInstancedVariant_ = false;
-
-    std::vector<UniformBuffer> mUniformBuffers_;
 };
 
 } // namespace clay

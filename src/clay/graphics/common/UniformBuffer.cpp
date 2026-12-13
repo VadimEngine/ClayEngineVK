@@ -22,7 +22,9 @@ UniformBuffer::UniformBuffer(BaseGraphicsContext& graphicsContext, vk::DeviceSiz
         .allocationSize = memRequirements.size,
         .memoryTypeIndex = mGraphicsContext_.findMemoryType(
             memRequirements.memoryTypeBits, 
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent // TODO see if this should be dynamic
+            // Host-visible and kept mapped: uniforms are rewritten from the CPU every
+            // frame (setData), so there is nothing to gain from device-local memory.
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent
         )
     };
 

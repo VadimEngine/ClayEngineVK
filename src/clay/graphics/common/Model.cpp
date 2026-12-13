@@ -3,7 +3,7 @@
 
 namespace clay {
 
-// TODO load from file logic
+// (Loading a model from a file is Resources::loadModel: it has to register the meshes.)
 
 // move constructor
 Model::Model(Model&& other) noexcept {
@@ -22,6 +22,10 @@ Model::~Model() {}
 
 void Model::addElement(const ModelElement& element) {
     mModelGroups_.push_back(element);
+}
+
+void Model::setElementMaterial(size_t index, Handle<Material> material) {
+    mModelGroups_.at(index).materialHandle = material;
 }
 
 } // namespace clay

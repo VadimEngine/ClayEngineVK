@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 // third party
@@ -157,7 +158,7 @@ void AppDesktop::presentFrame(const std::function<void(vk::CommandBuffer, uint32
 
     if (tempVSyncFlag) {
         mGraphicsContextDesktop_.setVSync(tempVSyncValue);
-        mGraphicsContextDesktop_.recreateSwapChain(mWindow_);
+        recreateSwapChain();
         tempVSyncFlag = false;
     }
 
@@ -172,7 +173,7 @@ void AppDesktop::presentFrame(const std::function<void(vk::CommandBuffer, uint32
      );
 
     if (result == vk::Result::eErrorOutOfDateKHR) {
-        mGraphicsContextDesktop_.recreateSwapChain(mWindow_);
+        recreateSwapChain();
         return;
     } else if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
         throw std::runtime_error("failed to acquire swap chain image!");
@@ -262,7 +263,7 @@ void AppDesktop::presentFrame(const std::function<void(vk::CommandBuffer, uint32
     }
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR || mFramebufferResized_) {
         mFramebufferResized_ = false;
-        mGraphicsContextDesktop_.recreateSwapChain(mWindow_);
+        recreateSwapChain();
     } else if (result != vk::Result::eSuccess) {
         throw std::runtime_error("failed to present swap chain image!");
     }
@@ -379,6 +380,17 @@ bool AppDesktop::isRunning() {
 
 Window& AppDesktop::getWindow() {
     return mWindow_;
+}
+
+void AppDesktop::recreateSwapChain() {
+    // A minimised window has a 0x0 framebuffer, which a swapchain cannot have: wait until
+    // it is back.
+    auto [width, height] = mWindow_.getDimensions();
+    while (width == 0 || height == 0) {
+        glfwWaitEvents();
+        std::tie(width, height) = mWindow_.getDimensions();
+    }
+    mGraphicsContextDesktop_.recreateSwapChain(width, height);
 }
 
 GraphicsContextDesktop& AppDesktop::getGraphicsContextDesktop() {

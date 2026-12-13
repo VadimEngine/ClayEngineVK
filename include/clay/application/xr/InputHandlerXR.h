@@ -1,4 +1,5 @@
 #pragma once
+#ifdef CLAY_PLATFORM_XR
 // standard lib
 #include <array>
 // third party
@@ -28,6 +29,8 @@ public:
 
     void suggestBindings();
 
+    // Logs which controller (interaction profile) each hand uses now; AppXR calls it when
+    // the runtime reports a change.
     void recordCurrentBindings();
 
     void createActionPoses();
@@ -54,7 +57,9 @@ private:
     XrInstance mXRInstance_;
     XrSession mSession_ = {};
 
-    float m_viewHeightM = 1.5f; // todo use a constant
+    // Where the head and hands are taken to be until tracking gives their first real poses:
+    // unrotated, at the origin of the local space (where the headset was at start-up).
+    static constexpr XrPosef kDefaultPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 
     XrActionSet mActionSet_;
 
@@ -88,17 +93,13 @@ private:
 
     XrSpace mLocalSpace_ = XR_NULL_HANDLE;
 
-    XrPosef mHeadPose_ = {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -m_viewHeightM}};
-
-    XrPosef mGripPose_[2] = {
-            {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -m_viewHeightM}},
-            {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -m_viewHeightM}}};
-
-    XrPosef mAimPose_[2] = {
-            {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -m_viewHeightM}},
-            {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -m_viewHeightM}}};
+    XrPosef mHeadPose_ = kDefaultPose;
+    XrPosef mGripPose_[2] = {kDefaultPose, kDefaultPose};
+    XrPosef mAimPose_[2] = {kDefaultPose, kDefaultPose};
 
     XrPath mHandPaths_[2] = {0, 0};
 };
 
 } // namespace clay
+
+#endif // CLAY_PLATFORM_XR

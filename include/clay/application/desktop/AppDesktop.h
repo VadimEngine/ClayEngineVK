@@ -54,6 +54,10 @@ protected:
 
     // Draw + present one loading-screen frame (used as the progress callback while
     // loadResourcesWithProgress runs). Pumps window events so the window stays live.
+    // Rebuilds the swapchain at the window's current framebuffer size (after a resize, a
+    // VSync change, or when presenting reports it out of date).
+    void recreateSwapChain();
+
     void renderLoadingProgress(float progress, const std::string& label);
     void recordLoadingCommandBuffer(vk::CommandBuffer commandBuffer, uint32_t imageIndex,
                                     float progress, const std::string& label);

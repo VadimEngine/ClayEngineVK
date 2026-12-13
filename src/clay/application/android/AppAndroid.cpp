@@ -1,9 +1,6 @@
 #ifdef CLAY_PLATFORM_ANDROID
-// third party
-#include <android/asset_manager.h>
-#include <android/bitmap.h>
-#include <android/imagedecoder.h>
 // clay
+#include "clay/utils/android/AndroidAssets.h"
 #include "clay/application/android/AppAndroid.h"
 #include "clay/gui/android/ImGuiComponentAndroid.h"
 #include "clay/gui/android/UiComponentAndroid.h"
@@ -201,75 +198,11 @@ void AppAndroid::setScene(BaseScene* pScene) {
 }
 
 utils::FileData AppAndroid::loadFileToMemory(const std::filesystem::path& filePath) {
-    auto *assetManager = mAndroidNativeApp_->activity->assetManager;
-    AAsset *asset = AAssetManager_open(assetManager, filePath.c_str(), AASSET_MODE_BUFFER);
-    if (!asset) {
-        throw std::runtime_error("Failed to open asset: " + filePath.string());
-    }
-    const size_t fileSize = static_cast<size_t>(AAsset_getLength(asset));
-
-    // AAsset_read may return less than asked (large compressed assets come in pieces), so
-    // read until the whole file is in; a short read used to leave garbage in the buffer.
-    auto buffer = std::make_unique<unsigned char[]>(fileSize);
-    size_t got = 0;
-    while (got < fileSize) {
-        const int n = AAsset_read(asset, buffer.get() + got, fileSize - got);
-        if (n <= 0) break;
-        got += static_cast<size_t>(n);
-    }
-    AAsset_close(asset);
-    if (got != fileSize) {
-        throw std::runtime_error("Short read of asset: " + filePath.string());
-    }
-
-    return {std::move(buffer), static_cast<std::size_t>(fileSize)};
+    return android::loadAssetFile(mAndroidNativeApp_->activity->assetManager, filePath);
 }
 
 utils::ImageData AppAndroid::loadImageFileToMemory(const std::filesystem::path& filePath) {
-    auto *assetManager = mAndroidNativeApp_->activity->assetManager;
-    AAsset *asset = AAssetManager_open(assetManager, filePath.c_str(), AASSET_MODE_STREAMING);
-
-    if (!asset) {
-        throw std::runtime_error("Failed to open asset file: " + filePath.string());
-    }
-
-    AImageDecoder *decoder = nullptr;
-    int result = AImageDecoder_createFromAAsset(asset, &decoder);
-    if (result != ANDROID_IMAGE_DECODER_SUCCESS) {
-        AAsset_close(asset);
-        throw std::runtime_error("Failed to create image decoder for file: " + filePath.string());
-    }
-
-    utils::ImageData imageData{};
-
-    const AImageDecoderHeaderInfo *info = AImageDecoder_getHeaderInfo(decoder);
-    imageData.width = AImageDecoderHeaderInfo_getWidth(info);
-    imageData.height = AImageDecoderHeaderInfo_getHeight(info);
-
-    if ((AndroidBitmapFormat) AImageDecoderHeaderInfo_getAndroidBitmapFormat(info) ==
-        AndroidBitmapFormat::ANDROID_BITMAP_FORMAT_RGBA_8888) {
-        imageData.channels = 4;
-    } else {
-        throw std::runtime_error("Unsupported Image format: " + filePath.string());
-    }
-
-    const size_t stride = AImageDecoder_getMinimumStride(decoder);
-    const size_t size = imageData.height * stride;
-
-    imageData.pixels = std::make_unique<unsigned char[]>(size);
-
-    result = AImageDecoder_decodeImage(decoder, imageData.pixels.get(), stride, size);
-    if (result != ANDROID_IMAGE_DECODER_SUCCESS) {
-        AImageDecoder_delete(decoder);
-        AAsset_close(asset);
-        throw std::runtime_error("Failed to decode image from asset.");
-    }
-
-    // Cleanup
-    AImageDecoder_delete(decoder);
-    AAsset_close(asset);
-
-    return imageData;
+    return android::loadAssetImage(mAndroidNativeApp_->activity->assetManager, filePath);
 }
 
 bool AppAndroid::handleInputEvent(AInputEvent* event) {

@@ -37,6 +37,8 @@ public:
     
     static constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
+    // The window is only needed here, for its surface and first framebuffer size: the
+    // context does not keep it (see recreateSwapChain).
     GraphicsContextDesktop(Window& window);
 
     ~GraphicsContextDesktop();
@@ -83,7 +85,7 @@ public:
 
     void createCommandPool();
 
-    void createSwapChain(Window& mWindow);
+    void createSwapChain(int width, int height);
 
     void createFramebuffers();
 
@@ -91,9 +93,11 @@ public:
 
     vk::PresentModeKHR chooseSwapPresentMode(const std::vector<vk::PresentModeKHR>& availablePresentModes, vk::PresentModeKHR desiredMode);
 
-    vk::Extent2D chooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities, Window& window);
+    vk::Extent2D chooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities, int width, int height);
 
-    void recreateSwapChain(Window& window);
+    // Rebuilds the swapchain (and what hangs off it) for a framebuffer of this size, which
+    // must not be zero: the caller waits out a minimised window first (AppDesktop does).
+    void recreateSwapChain(int width, int height);
 
     void cleanupSwapChain();
 
@@ -141,11 +145,14 @@ public:
 
     vk::SampleCountFlagBits getMSAASamples() const;
 
+    // Takes effect when the swapchain is next (re)created: call recreateSwapChain after it.
     void setVSync(bool enabled);
 
 public:
     vk::SurfaceKHR mSurface_;
-    vk::DebugUtilsMessengerEXT mDebugMessenger_; // TODO debug might need to go in the app instead of graphics
+    // The validation layers' messenger. It belongs to the Vulkan instance, so it lives (and
+    // dies) with the graphics context that owns the instance.
+    vk::DebugUtilsMessengerEXT mDebugMessenger_;
     uint32_t mCurrentFrame_ = 0;
     vk::SampleCountFlagBits mMSAASamples_ = vk::SampleCountFlagBits::e1;
     vk::Queue mPresentQueue_;
@@ -181,7 +188,6 @@ public:
     std::string mCapturePath_;      // pending frame capture ("" = none)
     uint32_t mCaptureCount_ = 0;
 
-    Window& mWindow_; // todo remove this
     bool mVSyncEnabled_;
 };
 

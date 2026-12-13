@@ -40,49 +40,25 @@ std::array<vk::VertexInputAttributeDescription, 2> Font::FontVertex::getAttribut
     return attributeDescriptions;
 }
 
-// temp populate method TODO merge this into GraphicsContext
-void populateImage(vk::Image image, const FT_Bitmap& bitmap, BaseGraphicsContext& mGContext_) {
+// Uploads a glyph bitmap (8-bit coverage, one byte per pixel) and leaves the image ready to
+// be sampled.
+void populateImage(vk::Image image, const FT_Bitmap& bitmap, BaseGraphicsContext& gContext) {
     // Assuming bitmap.pixel_mode == FT_PIXEL_MODE_GRAY and bitmap.num_grays == 256
-    vk::DeviceSize imageSize = bitmap.width * bitmap.rows; // 1 byte per pixel, single channel
-
-    vk::Buffer stagingBuffer;
-    vk::DeviceMemory stagingBufferMemory;
-    mGContext_.createBuffer(
-        imageSize,
-        vk::BufferUsageFlagBits::eTransferSrc,
-        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-        stagingBuffer,
-        stagingBufferMemory
-    );
-
-    void* data = mGContext_.getDevice().mapMemory(stagingBufferMemory, 0, imageSize);
-    memcpy(data, bitmap.buffer, static_cast<size_t>(imageSize));
-    mGContext_.getDevice().unmapMemory(stagingBufferMemory);
-    mGContext_.transitionImageLayout(
+    gContext.populateImage(
         image,
-        vk::Format::eR8Unorm,              // single channel 8-bit unsigned normalized
-        vk::ImageLayout::eUndefined,
-        vk::ImageLayout::eTransferDstOptimal,
-        1
-    );
-
-    mGContext_.copyBufferToImage(
-        stagingBuffer,
-        image,
+        bitmap.buffer,
+        static_cast<vk::DeviceSize>(bitmap.width) * bitmap.rows,
         static_cast<uint32_t>(bitmap.width),
-        static_cast<uint32_t>(bitmap.rows)
+        static_cast<uint32_t>(bitmap.rows),
+        vk::Format::eR8Unorm
     );
-
-    mGContext_.transitionImageLayout(
+    gContext.transitionImageLayout(
         image,
         vk::Format::eR8Unorm,
         vk::ImageLayout::eTransferDstOptimal,
         vk::ImageLayout::eShaderReadOnlyOptimal,
         1
     );
-
-    mGContext_.getDevice().destroyBuffer(stagingBuffer, nullptr);
-    mGContext_.getDevice().freeMemory(stagingBufferMemory, nullptr);
 }
 
 Font::Font(BaseGraphicsContext& gContext, utils::FileData& fontFileData, ShaderModule& vertShader, ShaderModule& fragShader, UniformBuffer& uniformBuffer)
@@ -358,11 +334,25 @@ void Font::createPipeline(ShaderModule& vertShader, ShaderModule& fragShader, Un
 
     mSampler_ = mGContext_.getDevice().createSampler(samplerInfo);
 
+    // Every slot of the glyph array needs a valid image view, but characters without a
+    // bitmap (space, control codes, glyphs the font lacks) have none. They never draw a
+    // quad, so any real glyph can stand in for them: the first one the font has.
+    vk::ImageView fallbackView{};
+    for (const vk::ImageView& view : mCharacterImageView_) {
+        if (view) {
+            fallbackView = view;
+            break;
+        }
+    }
+    if (!fallbackView) {
+        throw std::runtime_error("Font has no drawable glyphs");
+    }
+
     for (int i = 0; i < 128; ++i) {
         matConfig.imageArrayBindings.push_back(
             {
                 .sampler = mSampler_,
-                .imageView = mCharacterImageView_[i] ? mCharacterImageView_[i] : mCharacterImageView_['a'], // TODO fix this
+                .imageView = mCharacterImageView_[i] ? mCharacterImageView_[i] : fallbackView,
                 .binding = 1,
                 .descriptorType = vk::DescriptorType::eCombinedImageSampler
             }

@@ -115,6 +115,9 @@ void UiComponentDesktop::setProperty(const char* name, const char* property, con
 void UiComponentDesktop::setElementColor(const char* name, float r, float g, float b) {
     uibridge::setElementColor(name, r, g, b);
 }
+void UiComponentDesktop::setInnerRml(const char* name, const std::string& rml) {
+    uibridge::setInnerRml(name, rml.c_str());
+}
 void UiComponentDesktop::setIconTile(const char* imageName, const char* atlasFile,
                                          int x, int y, int w, int h) {
     uibridge::setIconTile(imageName, atlasFile, x, y, w, h);

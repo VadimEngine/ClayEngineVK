@@ -86,7 +86,8 @@ Mesh processMesh(BaseGraphicsContext& gContext, aiMesh* mesh, const aiScene* sce
         }
     }
 
-    // TODO material/texture logic
+    // Geometry only: which material the submesh uses is reported by name (processNode's
+    // matNames -> parseObjFile's outMaterialNames) for the caller to map to its materials.
     return {gContext, vertices, indices};
 }
 
@@ -239,7 +240,7 @@ Mesh::~Mesh() {
     finalize();
 }
 
-void Mesh::bindMesh(vk::CommandBuffer cmdBuffer) {
+void Mesh::bind(vk::CommandBuffer cmdBuffer) {
     vk::Buffer vertexBuffers[] = {mVertexBuffer_};
     vk::DeviceSize offsets[] = {0};
     cmdBuffer.bindVertexBuffers(0, 1, vertexBuffers, offsets);

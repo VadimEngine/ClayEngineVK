@@ -3,13 +3,12 @@
 
 namespace clay {
 
-Camera::Camera(const glm::vec3& position) {
-    // TODO move to initializer list
-    mPosition_ = position;
-    mForward_ = glm::vec3(0.0f, 0.0f, -1.0f);
-    mUp_ = glm::vec3(0.0f, 1.0f, 0.0f);
-    mRight_ = glm::normalize(glm::cross(mForward_, glm::vec3(0.0f, 1.0f, 0.0f)));
-    mOrientation_ = glm::identity<glm::quat>();
+Camera::Camera(const glm::vec3& position)
+    : mOrientation_(glm::identity<glm::quat>()),
+      mPosition_(position),
+      mForward_(0.0f, 0.0f, -1.0f),
+      mUp_(0.0f, 1.0f, 0.0f),
+      mRight_(1.0f, 0.0f, 0.0f) {
     updateCameraVectors();
 }
 

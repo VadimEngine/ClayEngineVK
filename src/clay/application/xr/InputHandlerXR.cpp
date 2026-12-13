@@ -1,20 +1,14 @@
 #ifdef CLAY_PLATFORM_XR
 
-// standard lib
-#include <vector>
-// project
-#include "clay/utils/common/Logger.h"
 // class
 #include "clay/application/xr/InputHandlerXR.h"
-
-// TODO move this
-#define OPENXR_CHECK(x, y)                                                                          \
-{                                                                                                   \
-    XrResult result = (x);                                                                          \
-    if (!XR_SUCCEEDED(result)) {                                                                    \
-        LOG_E("OPENXR Error: %d", int(result));                                                     \
-    }                                                                                               \
-}
+// standard lib
+#include <cstring>
+#include <string>
+#include <vector>
+// clay
+#include "clay/utils/common/Logger.h"
+#include "clay/utils/xr/OpenXR.h"
 
 namespace clay {
 
@@ -112,7 +106,7 @@ void InputHandlerXR::suggestBindings() {
         interactionProfileSuggestedBinding.countSuggestedBindings = (uint32_t)bindings.size();
         if (xrSuggestInteractionProfileBindings(theXrInstance, &interactionProfileSuggestedBinding) == XrResult::XR_SUCCESS)
             return true;
-        //XR_TUT_LOG("Failed to suggest bindings with " << profile_path);
+        LOG_W("OpenXR: failed to suggest bindings for %s", profile_path);
         return false;
     };
 
@@ -136,7 +130,6 @@ void InputHandlerXR::suggestBindings() {
                     {mAimPoseAction_, createXrPath("/user/hand/right/input/aim/pose", mXRInstance_)},
                     {mJoystickDirAction_, createXrPath("/user/hand/left/input/thumbstick", mXRInstance_)},
                     {mJoystickDirAction_, createXrPath("/user/hand/right/input/thumbstick", mXRInstance_)},
-                // TOOD /input/thumbstick/click,
             }
     );
     if (!any_ok) {
@@ -146,17 +139,24 @@ void InputHandlerXR::suggestBindings() {
 }
 
 void InputHandlerXR::recordCurrentBindings() {
-    if (mSession_) {
-        // now we are ready to:
-        XrInteractionProfileState interactionProfile = {XR_TYPE_INTERACTION_PROFILE_STATE, nullptr, 0};
-        // for each action, what is the binding?
-        OPENXR_CHECK(xrGetCurrentInteractionProfile(mSession_, mHandPaths_[0], &interactionProfile), "Failed to get profile.")
-        if (interactionProfile.interactionProfile) {
-            //XR_TUT_LOG("user/hand/left ActiveProfile " << FromXrPath(interactionProfile.interactionProfile).c_str());
+    if (!mSession_) return;
+    // Which controller (interaction profile) each hand is using now.
+    static const char* const kHandNames[2] = {"left", "right"};
+    for (int hand = 0; hand < 2; ++hand) {
+        XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+        if (!OPENXR_OK(xrGetCurrentInteractionProfile(mSession_, mHandPaths_[hand], &state),
+                       "Failed to get the current interaction profile")) {
+            continue;
         }
-        OPENXR_CHECK(xrGetCurrentInteractionProfile(mSession_, mHandPaths_[1], &interactionProfile), "Failed to get profile.")
-        if (interactionProfile.interactionProfile) {
-            //XR_TUT_LOG("user/hand/right ActiveProfile " << FromXrPath(interactionProfile.interactionProfile).c_str());
+        if (state.interactionProfile == XR_NULL_PATH) {
+            LOG_I("OpenXR: %s hand has no active controller", kHandNames[hand]);
+            continue;
+        }
+        char profile[XR_MAX_PATH_LENGTH] = {};
+        uint32_t length = 0;
+        if (OPENXR_OK(xrPathToString(mXRInstance_, state.interactionProfile, sizeof(profile), &length, profile),
+                      "Failed to name the interaction profile")) {
+            LOG_I("OpenXR: %s hand uses %s", kHandNames[hand], profile);
         }
     }
 }
@@ -217,9 +217,8 @@ void InputHandlerXR::pollActions(XrTime predictedTime) {
             (headLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
             (headLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
             mHeadPose_ = headLocation.pose;
-        } else {
-            LOG_E("Failed to get headpose %d", result);
         }
+        // (else: tracking is lost for now; keep the last known pose)
     }
     // We pose a single Action, twice - once for each subAction Path.
     actionStateGetInfo.action = mGripPoseAction_;
@@ -275,14 +274,14 @@ void InputHandlerXR::pollActions(XrTime predictedTime) {
     for (int i = 0; i < static_cast<int>(InputHandlerXR::Button::LAST); ++i) {
         actionStateGetInfo.action = mButtonActions_[i];
         actionStateGetInfo.subactionPath = 0;
-        OPENXR_CHECK(xrGetActionStateBoolean(mSession_, &actionStateGetInfo, &mButtonStates_[i]), "Failed to get Boolean State of " + i +" Button action.")
+        OPENXR_CHECK(xrGetActionStateBoolean(mSession_, &actionStateGetInfo, &mButtonStates_[i]), "Failed to get Boolean State of a Button action.")
     }
 
     // joystick direction
     for (int i = 0; i < 2; i++) {
         actionStateGetInfo.action = mJoystickDirAction_;
         actionStateGetInfo.subactionPath = mHandPaths_[i];
-        OPENXR_CHECK(xrGetActionStateVector2f(mSession_, &actionStateGetInfo, &mJoystickDirState_[i]), "Failed to get Vec2 State of Change Color action.")
+        OPENXR_CHECK(xrGetActionStateVector2f(mSession_, &actionStateGetInfo, &mJoystickDirState_[i]), "Failed to get Vec2 State of the Joystick action.")
     }
 }
 
@@ -314,5 +313,6 @@ float InputHandlerXR::getGrabState(InputHandlerXR::Hand hand) const {
     return mGrabState_[static_cast<int>(hand)].currentState;
 }
 
-}
-#endif
+} // namespace clay
+
+#endif // CLAY_PLATFORM_XR

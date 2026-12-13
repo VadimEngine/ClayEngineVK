@@ -6,9 +6,6 @@
 
 namespace clay::ecs {
 
-// TODO template add/remove
-// todo see if scene specific resources can be used
-
 EntityManager::EntityManager(BaseGraphicsContext& gContext, Resources& resources) 
     : mGraphicsContext_(gContext), mResources_(resources), mRenderSystem_(gContext, resources) {}
 

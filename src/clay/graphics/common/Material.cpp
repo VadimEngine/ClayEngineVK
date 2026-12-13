@@ -12,7 +12,7 @@ Material::Material(const MaterialConfig& config)
     createDescriptorSet(config);
 }
 
-void Material::bindMaterial(vk::CommandBuffer cmdBuffer) const {
+void Material::bind(vk::CommandBuffer cmdBuffer) const {
     cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, getPipeline());
 
     cmdBuffer.bindDescriptorSets(

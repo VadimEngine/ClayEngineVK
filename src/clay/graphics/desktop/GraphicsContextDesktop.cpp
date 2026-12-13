@@ -79,9 +79,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     return VK_FALSE;
 }
 
-GraphicsContextDesktop::GraphicsContextDesktop(Window& window)  
-    : mWindow_(window),
-      mVSyncEnabled_(false) {
+GraphicsContextDesktop::GraphicsContextDesktop(Window& window)
+    : mVSyncEnabled_(false) {
     initialize(window);
 }
 
@@ -94,7 +93,7 @@ void GraphicsContextDesktop::initialize(Window& window) {
     mFrameDimensions_ = window.getDimensions();
     pickPhysicalDevice();
     createLogicalDevice();
-    createSwapChain(window);
+    createSwapChain(mFrameDimensions_.first, mFrameDimensions_.second);
     createImageViews();
     createRenderPass();
     createCommandPool();
@@ -624,7 +623,7 @@ void GraphicsContextDesktop::createCommandPool() {
     mCommandPool_ = mDevice_.createCommandPool(poolInfo);
 }
 
-void GraphicsContextDesktop::createSwapChain(Window& mWindow) {
+void GraphicsContextDesktop::createSwapChain(int width, int height) {
     SwapChainSupportDetails swapChainSupport = querySwapChainSupport(mPhysicalDevice_);
 
     vk::SurfaceFormatKHR surfaceFormat = chooseSwapSurfaceFormat(swapChainSupport.formats);
@@ -632,7 +631,7 @@ void GraphicsContextDesktop::createSwapChain(Window& mWindow) {
     if (!mVSyncEnabled_) {
         presentMode = chooseSwapPresentMode(swapChainSupport.presentModes, vk::PresentModeKHR::eMailbox);
     }
-    vk::Extent2D extent = chooseSwapExtent(swapChainSupport.capabilities, mWindow);
+    vk::Extent2D extent = chooseSwapExtent(swapChainSupport.capabilities, width, height);
 
     uint32_t imageCount = swapChainSupport.capabilities.minImageCount + 1;
     if (swapChainSupport.capabilities.maxImageCount > 0 && imageCount > swapChainSupport.capabilities.maxImageCount) {
@@ -726,12 +725,11 @@ vk::PresentModeKHR GraphicsContextDesktop::chooseSwapPresentMode(const std::vect
     return vk::PresentModeKHR::eFifo;
 }
 
-vk::Extent2D GraphicsContextDesktop::chooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities, Window& window) {
+vk::Extent2D GraphicsContextDesktop::chooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities, int width, int height) {
     if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
         return capabilities.currentExtent;
     } else {
-        auto [width, height] = window.getDimensions();
-
+        // The surface leaves the size to the swapchain: the window's framebuffer size.
         vk::Extent2D actualExtent = {
             static_cast<uint32_t>(width),
             static_cast<uint32_t>(height)
@@ -744,20 +742,12 @@ vk::Extent2D GraphicsContextDesktop::chooseSwapExtent(const vk::SurfaceCapabilit
     }
 }
 
-// TODO fix this to not take in window but only the needed information
-void GraphicsContextDesktop::recreateSwapChain(Window& window) {
-    auto [width, height] = window.getDimensions();
-
-    while (width == 0 || height == 0) {
-        std::tie(width, height) = window.getDimensions();
-        glfwWaitEvents();
-    }
-
+void GraphicsContextDesktop::recreateSwapChain(int width, int height) {
     mDevice_.waitIdle();
 
     cleanupSwapChain();
 
-    createSwapChain(window);
+    createSwapChain(width, height);
     // The frame is now this size: everything that lays itself out or maps the pointer by
     // getFrameDimensions() (the UI view, picking, 2D overlays) must see the new one.
     // (Left at the start-up size, the UI stayed laid out for the old window after a
@@ -1099,7 +1089,6 @@ vk::SampleCountFlagBits GraphicsContextDesktop::getMSAASamples() const {
 
 void GraphicsContextDesktop::setVSync(bool enabled) {
     mVSyncEnabled_ = enabled;
-    recreateSwapChain(mWindow_);
 }
 
 

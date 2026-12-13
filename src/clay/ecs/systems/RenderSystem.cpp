@@ -241,8 +241,8 @@ void RenderSystem::render(EntityManager& entityManager, vk::CommandBuffer cmdBuf
         Material& material = mResources_[skybox->getMaterialHandle()];
         Mesh& mesh = mResources_[skybox->getMeshHandle()];
 
-        material.bindMaterial(cmdBuffer);
-        mesh.bindMesh(cmdBuffer);
+        material.bind(cmdBuffer);
+        mesh.bind(cmdBuffer);
 
         ModelPush push{ skybox->getModelMatrix(), skybox->getColor() };
         material.pushConstants(cmdBuffer, &push, sizeof(push), kPushStages);
@@ -257,10 +257,10 @@ void RenderSystem::render(EntityManager& entityManager, vk::CommandBuffer cmdBuf
             Mesh& mesh = mResources_[tilemap->getMeshHandle()];
 
             // Bind material (pipeline + descriptors including SSBO)
-            material.bindMaterial(cmdBuffer);
+            material.bind(cmdBuffer);
 
             // Bind mesh vertex/index buffers
-            mesh.bindMesh(cmdBuffer);
+            mesh.bind(cmdBuffer);
 
             // Draw all tiles with one instanced draw call
             cmdBuffer.drawIndexed(
@@ -395,11 +395,11 @@ void RenderSystem::render(EntityManager& entityManager, vk::CommandBuffer cmdBuf
                 data.color = tintedColor(entityManager.mModelRenderable[member.entity]);
             }
             if (item.instanced != boundMaterial) {
-                item.instanced->bindMaterial(cmdBuffer);
+                item.instanced->bind(cmdBuffer);
                 boundMaterial = item.instanced;
             }
             if (item.mesh != boundMesh) {
-                item.mesh->bindMesh(cmdBuffer);
+                item.mesh->bind(cmdBuffer);
                 boundMesh = item.mesh;
             }
             cmdBuffer.drawIndexed(item.mesh->getIndicesCount(), static_cast<uint32_t>(j - i), 0, 0, first);
@@ -410,11 +410,11 @@ void RenderSystem::render(EntityManager& entityManager, vk::CommandBuffer cmdBuf
         ++i;
 
         if (item.material != boundMaterial) {
-            item.material->bindMaterial(cmdBuffer);
+            item.material->bind(cmdBuffer);
             boundMaterial = item.material;
         }
         if (item.mesh != boundMesh) {
-            item.mesh->bindMesh(cmdBuffer);
+            item.mesh->bind(cmdBuffer);
             boundMesh = item.mesh;
         }
 
@@ -442,7 +442,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
     if (entityManager.mSignatures[e][ComponentType::TEXT]) {
         TextRenderable& text = entityManager.mTextRenderables[e];
 
-        text.mpFont_->getMaterial().bindMaterial(cmdBuffer);
+        text.mpFont_->getMaterial().bind(cmdBuffer);
 
         ModelPush push{ world * glm::scale(glm::mat4(1.0f), text.mScale_), text.mColor_ };
         text.mpFont_->getMaterial().pushConstants(cmdBuffer, &push, sizeof(push), kPushStages);
@@ -459,7 +459,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
         Material& material = mResources_[sprite.materialHandle];
         Mesh& mesh = mResources_[sprite.meshHandle];
 
-        material.bindMaterial(cmdBuffer);
+        material.bind(cmdBuffer);
 
         struct PushConstants {
             glm::mat4 model;
@@ -469,7 +469,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
 
         material.pushConstants(cmdBuffer, &push, sizeof(push), kPushStages);
 
-        mesh.bindMesh(cmdBuffer);
+        mesh.bind(cmdBuffer);
         cmdBuffer.drawIndexed(mesh.getIndicesCount(), 1, 0, 0, 0);
 
     } else if (entityManager.mSignatures[e][ComponentType::ANIMATION_2D_RENDERABLE]) {
@@ -478,7 +478,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
 
         // Bind the animation's material (spritesheet)
         Material& material = mResources_[animation.materialHandle];
-        material.bindMaterial(cmdBuffer);
+        material.bind(cmdBuffer);
 
         Transform offsetTransform = transform;
         offsetTransform.mPosition_ += animRenderable.mOffset_;
@@ -497,7 +497,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
         material.pushConstants(cmdBuffer, &push, sizeof(push), kPushStages);
 
         Mesh& mesh = mResources_[animRenderable.meshHandle];
-        mesh.bindMesh(cmdBuffer);
+        mesh.bind(cmdBuffer);
         cmdBuffer.drawIndexed(mesh.getIndicesCount(), 1, 0, 0, 0);
 
     } else if (entityManager.mSignatures[e][ComponentType::SKELETAL_ANIMATION_RENDERABLE]) {
@@ -507,7 +507,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
         AnimatedMesh& mesh = mResources_[animRenderable.meshHandle];
         Material& material = mResources_[animRenderable.materialHandle];
 
-        material.bindMaterial(cmdBuffer);
+        material.bind(cmdBuffer);
 
         ModelPush push;
         push.model = world;
@@ -515,7 +515,7 @@ void RenderSystem::drawOther(EntityManager& entityManager, Entity e, vk::Command
 
         material.pushConstants(cmdBuffer, &push, sizeof(push), kPushStages);
 
-        mesh.bindMesh(cmdBuffer);
+        mesh.bind(cmdBuffer);
         cmdBuffer.drawIndexed(mesh.getIndicesCount(), animRenderable.instanceCount, 0, 0, 0);
     }
 }
@@ -524,8 +524,8 @@ void RenderSystem::drawDebugColliders(EntityManager& entityManager, vk::CommandB
     Material& debugMaterial = mResources_[mDebugMaterialHandle_];
     Mesh& planeMesh = mResources_[mDebugMeshHandle_];
 
-    debugMaterial.bindMaterial(cmdBuffer);
-    planeMesh.bindMesh(cmdBuffer);
+    debugMaterial.bind(cmdBuffer);
+    planeMesh.bind(cmdBuffer);
 
     // One unit quad, stretched to `scale` at `pos`.
     auto drawQuad = [&](const glm::vec3& pos, const glm::vec3& scale, const glm::vec4& color) {
@@ -643,7 +643,7 @@ void RenderSystem::renderShadowCasters(EntityManager& entityManager, vk::Command
         // Instanced: the light matrix is pushed once, each caster's model matrix comes
         // from the instance buffer, and every caster sharing a mesh is one draw.
         const Material& instanced = mResources_[shadowMaterial.getInstancedVariant()];
-        instanced.bindMaterial(cmdBuffer);
+        instanced.bind(cmdBuffer);
         instanced.pushConstants(cmdBuffer, &lightViewProj, sizeof(lightViewProj), kPushStages);
 
         uint32_t instanceBase = 0;
@@ -660,18 +660,18 @@ void RenderSystem::renderShadowCasters(EntityManager& entityManager, vk::Command
                 instances[j].model = mWorldCache_[member.entity].world * member.element->localTransform;
                 instances[j].color = glm::vec4(1.0f);
             }
-            item.mesh->bindMesh(cmdBuffer);
+            item.mesh->bind(cmdBuffer);
             cmdBuffer.drawIndexed(item.mesh->getIndicesCount(), static_cast<uint32_t>(j - i), 0, 0,
                                   instanceBase + static_cast<uint32_t>(i));
             ++drawn;
             i = j;
         }
     } else {
-        shadowMaterial.bindMaterial(cmdBuffer);
+        shadowMaterial.bind(cmdBuffer);
         const Mesh* boundMesh = nullptr;
         for (const ShadowItem& item : mShadowList_) {
             if (item.mesh != boundMesh) {
-                item.mesh->bindMesh(cmdBuffer);
+                item.mesh->bind(cmdBuffer);
                 boundMesh = item.mesh;
             }
             const glm::mat4 mvp = lightViewProj * mWorldCache_[item.entity].world * item.element->localTransform;
@@ -700,8 +700,8 @@ void RenderSystem::renderModel(const Model& model, vk::CommandBuffer cmdBuffer, 
         Mesh& mesh = mResources_[eachElement.meshHandle];
         Material& material = mResources_[eachElement.materialHandle];
 
-        material.bindMaterial(cmdBuffer);
-        mesh.bindMesh(cmdBuffer);
+        material.bind(cmdBuffer);
+        mesh.bind(cmdBuffer);
 
         const glm::mat4 elementModel = baseModel * eachElement.localTransform;
         std::memcpy(pushData.data(), &elementModel, sizeof(glm::mat4));

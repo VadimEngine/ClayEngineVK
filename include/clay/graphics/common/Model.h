@@ -34,6 +34,9 @@ public:
 
     void addElement(const ModelElement& element);
 
+    // Gives one element another material (e.g. per-material parts of a loaded model).
+    void setElementMaterial(size_t index, Handle<Material> material);
+
     const std::vector<ModelElement>& getElements() const { return mModelGroups_; }
 
 private:

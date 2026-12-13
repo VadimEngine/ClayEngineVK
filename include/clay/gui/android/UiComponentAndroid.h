@@ -80,6 +80,8 @@ public:
     static void setElementColor(const char* name, float r, float g, float b);
     // Any RCSS property by element id, e.g. setProperty("Title", "opacity", "0.5").
     static void setProperty(const char* name, const char* property, const std::string& value);
+    // Replace an element's contents with RML markup (e.g. text with inline <img sprite=...>).
+    static void setInnerRml(const char* name, const std::string& rml);
     static void setIconTile(const char* imageName, const char* atlasFile,
                             int x, int y, int w, int h);
     static void setVisible(const char* name, bool visible);

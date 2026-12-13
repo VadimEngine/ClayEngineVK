@@ -120,8 +120,6 @@ void InputHandlerDesktop::onMouseRelease(MouseEvent::Button button) {
     trimBuffer(mMouseEventQueue_);
 }
 
-// TODO debug why this is causing lag when the mouse moves a lot
-// i think it because the mouse events are never processed so the queue is only ever cleared by trimBuffer()
 void InputHandlerDesktop::onMouseMove(int x, int y) {
     auto button = MouseEvent::Button::NONE;
 
@@ -132,12 +130,18 @@ void InputHandlerDesktop::onMouseMove(int x, int y) {
         }
     }
     mMousePosition_ = {x, y};
-    mMouseEventQueue_.push(MouseEvent(
-        MouseEvent::Type::MOVE,
-        button,
-        mMousePosition_
-    ));
+    const MouseEvent move(MouseEvent::Type::MOVE, button, mMousePosition_);
 
+    // A mouse sends far more moves than there are frames. Queued one by one they filled the
+    // (short) queue between two frames and pushed the clicks and scrolls out of it; a run of
+    // moves is worth only its last position, so the newest replaces the one before it.
+    if (!mMouseEventQueue_.empty() &&
+        mMouseEventQueue_.back().getType() == MouseEvent::Type::MOVE &&
+        mMouseEventQueue_.back().getButton() == button) {
+        mMouseEventQueue_.back() = move;
+        return;
+    }
+    mMouseEventQueue_.push(move);
     trimBuffer(mMouseEventQueue_);
 }
 

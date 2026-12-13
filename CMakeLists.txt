@@ -241,6 +241,12 @@ endif()
 target_link_libraries(${PROJECT_NAME} PUBLIC ${CLAY_COMMON_LIBS} ${CLAY_PLATFORM_LIBS})
 target_compile_definitions(${PROJECT_NAME} PUBLIC VULKAN_HPP_NO_STRUCT_CONSTRUCTORS)
 
+# CLAY_OS_ANDROID: the code shared by every app that runs on Android - the plain Android app
+# (CLAY_PLATFORM_ANDROID) and the OpenXR app (CLAY_PLATFORM_XR): assets, activity lifecycle,
+# logging (clay/utils/android, clay/application/android/AndroidLifecycle).
+if(CLAY_PLATFORM_XR OR CLAY_PLATFORM_ANDROID)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC CLAY_OS_ANDROID)
+endif()
 if(CLAY_PLATFORM_XR)
     target_compile_definitions(${PROJECT_NAME} PUBLIC CLAY_PLATFORM_XR)
     # PhysX needs exactly one of _DEBUG / NDEBUG: optimised configs (the APK's release

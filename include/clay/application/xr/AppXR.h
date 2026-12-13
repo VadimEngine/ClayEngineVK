@@ -2,26 +2,35 @@
 #ifdef CLAY_PLATFORM_XR
 // standard lib
 #include <chrono>
+#include <filesystem>
 #include <list>
+#include <memory>
 // clay
-#include "clay/application/xr/XRSystem.h"
-#include "clay/application/xr/XRSystem.h"
 #include "clay/application/common/BaseApp.h"
 #include "clay/application/common/BaseScene.h"
-#include "clay/utils/xr/UtilsXR.h"
 #include "clay/application/xr/InputHandlerXR.h"
+#include "clay/application/xr/XRSystem.h"
+#include "clay/graphics/xr/GraphicsContextXR.h"
 #include "clay/graphics/xr/PanelRenderTargetXR.h"
+#include "clay/utils/xr/UtilsXR.h"
 
 namespace clay {
 
+// An XR application: the frame loop (OpenXR frame timing, both eyes drawn in one multiview
+// pass), controller input and the scene stack, on top of an initialised XRSystem.
 class AppXR : public BaseApp {
 public:
+    // Takes ownership of the graphics context xrSystem created. Files are read from the
+    // APK's assets (Resources::setFileLoader) unless the app sets another loader.
     AppXR(XRSystem* system);
 
     virtual ~AppXR() = default;
 
     virtual void initialize();
 
+    // The main loop: returns when the OS or the runtime asks the app to quit, with OpenXR
+    // already shut down (XRSystem::finalize). End android_main with
+    // android::Lifecycle::exitProcess() after it.
     void Run();
 
     void setScene(BaseScene* newScene);
@@ -34,10 +43,10 @@ public:
 
     AAssetManager* getAssetManager();
 
-    // todo change with filepath instead of string
-    utils::FileData loadFileToMemory_XR(const std::string& filePath);
+    // A file / an image (decoded to RGBA8) from the APK's assets.
+    utils::FileData loadFileToMemory(const std::filesystem::path& filePath);
 
-    utils::ImageData loadImageFileToMemory_XR(const std::string &filePath);
+    utils::ImageData loadImageFileToMemory(const std::filesystem::path& filePath);
 
     //private:
 

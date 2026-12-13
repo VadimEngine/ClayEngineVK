@@ -2,8 +2,7 @@
 #include "clay/gui/android/UiComponentAndroid.h"
 #include "clay/gui/desktop/UiBridge.h"
 #include "clay/graphics/android/GraphicsContextAndroid.h"
-#include <android/asset_manager.h>
-#include <android/imagedecoder.h>
+#include "clay/utils/android/AndroidAssets.h"
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -17,40 +16,9 @@ void UiComponentAndroid::initialize(android_app* app, BaseGraphicsContext* graph
                                     const char* uiRoot) {
     mpGraphics_ = graphics;
     AAssetManager* assets = app->activity->assetManager;
-    // Fonts: the files in an asset folder.
-    uibridge::setFileLister([assets](const std::string& dir) {
-        std::vector<std::string> out;
-        if (AAssetDir* d = AAssetManager_openDir(assets, dir.c_str())) {
-            while (const char* name = AAssetDir_getNextFileName(d)) out.push_back(dir + "/" + name);
-            AAssetDir_close(d);
-        }
-        return out;
-    });
-    // <img> sources: decoded from the assets as RGBA.
-    uibridge::setImageLoader([assets](const std::string& path) {
-        // Closed / deleted on every way out (the errors below throw).
-        const std::unique_ptr<AAsset, void (*)(AAsset*)> asset(
-            AAssetManager_open(assets, path.c_str(), AASSET_MODE_STREAMING), &AAsset_close);
-        if (!asset) throw std::runtime_error("no such asset: " + path);
-        AImageDecoder* rawDecoder = nullptr;
-        if (AImageDecoder_createFromAAsset(asset.get(), &rawDecoder) != ANDROID_IMAGE_DECODER_SUCCESS) {
-            throw std::runtime_error("cannot decode: " + path);
-        }
-        const std::unique_ptr<AImageDecoder, void (*)(AImageDecoder*)> decoder(rawDecoder, &AImageDecoder_delete);
-        AImageDecoder_setAndroidBitmapFormat(decoder.get(), ANDROID_BITMAP_FORMAT_RGBA_8888);
-        const AImageDecoderHeaderInfo* info = AImageDecoder_getHeaderInfo(decoder.get());
-        utils::ImageData img{};
-        img.width = AImageDecoderHeaderInfo_getWidth(info);
-        img.height = AImageDecoderHeaderInfo_getHeight(info);
-        img.channels = 4;
-        const size_t stride = static_cast<size_t>(img.width) * 4;
-        const size_t size = stride * static_cast<size_t>(img.height);
-        img.pixels = std::make_unique<unsigned char[]>(size);
-        if (AImageDecoder_decodeImage(decoder.get(), img.pixels.get(), stride, size) != ANDROID_IMAGE_DECODER_SUCCESS) {
-            throw std::runtime_error("decode failed: " + path);
-        }
-        return img;
-    });
+    // Fonts: the files in an asset folder. <img> sources: decoded from the assets as RGBA.
+    uibridge::setFileLister([assets](const std::string& dir) { return android::listAssetDir(assets, dir); });
+    uibridge::setImageLoader([assets](const std::string& path) { return android::loadAssetImage(assets, path); });
     uibridge::init(graphics, uiRoot);
 }
 
@@ -155,6 +123,9 @@ void UiComponentAndroid::setProperty(const char* name, const char* property, con
 }
 void UiComponentAndroid::setElementColor(const char* name, float r, float g, float b) {
     uibridge::setElementColor(name, r, g, b);
+}
+void UiComponentAndroid::setInnerRml(const char* name, const std::string& rml) {
+    uibridge::setInnerRml(name, rml.c_str());
 }
 void UiComponentAndroid::setIconTile(const char* imageName, const char* atlasFile,
                                          int x, int y, int w, int h) {

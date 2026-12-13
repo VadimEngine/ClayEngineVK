@@ -32,6 +32,14 @@ public:
 
     bool isRunning() const;
 
+    /**
+     * Fill the monitor the window is mostly on (at that monitor's current resolution), or go
+     * back to the window as it was before. A RESIZED event follows as for any resize.
+     */
+    void setFullscreen(bool fullscreen);
+
+    bool isFullscreen() const;
+
     vk::SurfaceKHR createSurface(vk::Instance& instance);
 
     void pushEvent(WindowEvent evt);
@@ -51,6 +59,8 @@ private:
     InputHandlerDesktop mInputHandler_;
     /** Queue to hold window events such as resize, close, focus lost/gain */
     std::queue<WindowEvent> mWindowEventQueue_;
+    /** The window's place and size before it went full screen, to go back to */
+    int mWindowedX_ = 0, mWindowedY_ = 0, mWindowedWidth_ = DEFAULT_WIDTH, mWindowedHeight_ = DEFAULT_HEIGHT;
 };
 
 } // namespace clay

@@ -205,7 +205,7 @@ void TextRenderable::createVertexBuffer(BaseGraphicsContext& gContext) {
 }
 
 void TextRenderable::render(vk::CommandBuffer cmdBuffer, const glm::mat4& parentModelMat) {
-    mpFont_->getMaterial().bindMaterial(cmdBuffer);
+    mpFont_->getMaterial().bind(cmdBuffer);
 
     struct PushConstants {
         glm::mat4 model;

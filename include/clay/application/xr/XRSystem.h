@@ -1,23 +1,35 @@
 #pragma once
 #ifdef CLAY_PLATFORM_XR
-
-#include "clay/graphics/xr/GraphicsContextXR.h" // todo remove this
+// standard lib
+#include <functional>
+#include <string>
+#include <vector>
+// clay
+#include "clay/application/android/AndroidLifecycle.h"
+#include "clay/utils/xr/OpenXR.h"
 
 namespace clay {
 
+class GraphicsContextXR;
+
+// The OpenXR side of an XR app: the instance, the session and its state, the reference
+// spaces and the eye swapchains. Everything Android (the activity's lifecycle, its event
+// queue, its assets) is android::Lifecycle's job - see getLifecycle().
+//
+//   clay::XRSystem xrSystem(androidApp);
+//   xrSystem.mResolutionScale_ = 1.3f;   // optional settings, before initialize()
+//   xrSystem.initialize();
+//   MyApp app(&xrSystem);                // a clay::AppXR
+//   app.Run();
+//   clay::android::Lifecycle::exitProcess();
 class XRSystem {
 public:
-    // Custom data structure that is used by PollSystemEvents().
-    struct AndroidAppState {
-        ANativeWindow* nativeWindow = nullptr;
-        bool windowInitialized = false;
-        bool resumed = false;
-    };
-
+    // One swapchain whose images are arrays with a layer per view (eye): the stereo render
+    // pass draws both at once (multiview).
     struct SwapchainInfo {
         XrSwapchain swapchain = XR_NULL_HANDLE;
-        int64_t swapchainFormat = 0;
-        std::vector<VkImageView> imageViews;
+        int64_t swapchainFormat = 0; // a VkFormat
+        std::vector<VkImageView> imageViews; // one per swapchain image, all layers
     };
 
     struct RenderLayerInfo {
@@ -27,94 +39,107 @@ public:
         std::vector<XrCompositionLayerProjectionView> layerProjectionViews;
     };
 
-    // Processes the next command from the Android OS. It updates AndroidAppState.
-    static void AndroidAppHandleCmd(struct android_app *app, int32_t cmd);
+    explicit XRSystem(android_app* pAndroidApp);
 
-    XRSystem(android_app* pAndroidApp);
-
+    // Starts OpenXR: loader, instance, system, session (with the Vulkan graphics context it
+    // needs), reference spaces and swapchains. Returns once the activity has its window.
     void initialize();
 
+    // Destroys what initialize() made (not the graphics context, which the app owns): the
+    // swapchains, spaces, session and instance. Call once the app has stopped rendering and
+    // while the graphics context is still alive. Safe to call twice.
     void finalize();
 
-    void PollSystemEvents();
+    // Handles the waiting Android and OpenXR events (lifecycle changes, session state).
+    // Sleeps instead of spinning while there is nothing to render. Once per main-loop turn.
+    void pollEvents();
 
-    void CreateInstance();
+    // False once the OS or the runtime has asked the app to quit.
+    bool isApplicationRunning() const { return mApplicationRunning_; }
+    // True between xrBeginSession and xrEndSession.
+    bool isSessionRunning() const { return mSessionRunning_; }
+    // Whether frames should be rendered now: the session runs and the activity is in the
+    // foreground. (While it is paused the runtime makes xrWaitFrame return at once, so
+    // rendering then would spin the CPU/GPU flat out for frames nobody sees.)
+    bool shouldRender() const { return mSessionRunning_ && mLifecycle_.isResumed(); }
+    // Whether the session is in a state that shows frames (synchronised, visible, focused).
+    bool isSessionActive() const;
 
-    void DestroyInstance();
+    android::Lifecycle& getLifecycle() { return mLifecycle_; }
+    const android::Lifecycle& getLifecycle() const { return mLifecycle_; }
 
-    void CreateDebugMessenger();
+    XrInstance getInstance() const { return mInstance_; }
+    XrSession getSession() const { return mSession_; }
+    XrSpace getLocalSpace() const { return mLocalSpace_; }
+    XrSpace getHeadSpace() const { return mHeadSpace_; }
+    XrViewConfigurationType getViewConfiguration() const { return mViewConfiguration_; }
+    uint32_t getViewCount() const { return static_cast<uint32_t>(mViewConfigurationViews_.size()); }
+    XrEnvironmentBlendMode getEnvironmentBlendMode() const { return mEnvironmentBlendMode_; }
+    const SwapchainInfo& getColorSwapchain() const { return mColorSwapchain_; }
+    const SwapchainInfo& getDepthSwapchain() const { return mDepthSwapchain_; }
 
-    void DestroyDebugMessenger();
-
-    void GetInstanceProperties();
-
-    void GetSystemID();
-
-    void GetEnvironmentBlendModes();
-
-    void GetViewConfigurationViews();
-
-    void CreateSession();
-
-    void DestroySession();
-
-    void DestroyResources();
-
-    void PollEvents();
-
-    void CreateReferenceSpace();
-
-    void DestroyReferenceSpace();
-
-    void CreateSwapchains();
-
-    void DestroySwapchains();
-
-    AndroidAppState mAndroidAppState_;
-    android_app* mpAndroidApp_ = nullptr;
-
-    XrInstance m_xrInstance = XR_NULL_HANDLE;
-    std::vector<const char *> m_activeAPILayers = {};
-    std::vector<const char *> m_activeInstanceExtensions = {};
-    std::vector<std::string> m_apiLayers = {};
-    std::vector<std::string> m_instanceExtensions = {};
-
-    XrDebugUtilsMessengerEXT m_debugUtilsMessenger = XR_NULL_HANDLE;
-
-    XrFormFactor m_formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-    XrSystemId m_systemID = {};
-
-    XrSystemProperties m_systemProperties = {XR_TYPE_SYSTEM_PROPERTIES};
-
-    XrSession m_session = {};
-    XrSessionState m_sessionState = XR_SESSION_STATE_UNKNOWN;
-    bool m_applicationRunning = true;
-    bool m_sessionRunning = false;
-
-    std::vector<XrViewConfigurationType> m_applicationViewConfigurations = {XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MONO};
-    std::vector<XrViewConfigurationType> m_viewConfigurations;
-    XrViewConfigurationType m_viewConfiguration = XR_VIEW_CONFIGURATION_TYPE_MAX_ENUM;
-    std::vector<XrViewConfigurationView> m_viewConfigurationViews;
-
+    // ---- settings: set before initialize() ------------------------------------------------
+    // Shown by the runtime (e.g. in its performance overlay).
+    std::string mApplicationName_ = "ClayEngineVK XR";
     // Eye-buffer resolution: the runtime's recommended size times this, clamped to its
-    // maximum. > 1 supersamples (sharper text and edges, more GPU). Set before initialize().
+    // maximum. > 1 supersamples (sharper text and edges, more GPU).
     float mResolutionScale_ = 1.0f;
-    // The per-eye size actually rendered (set in initialize()).
+    // In order of preference; the first one the device supports is used.
+    std::vector<XrViewConfigurationType> mApplicationViewConfigurations_ = {
+        XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MONO};
+    std::vector<XrEnvironmentBlendMode> mApplicationEnvironmentBlendModes_ = {
+        XR_ENVIRONMENT_BLEND_MODE_OPAQUE, XR_ENVIRONMENT_BLEND_MODE_ADDITIVE};
+
+    // ---- results of initialize() ----------------------------------------------------------
+    // The per-eye size actually rendered.
     uint32_t mEyeWidth_ = 0;
     uint32_t mEyeHeight_ = 0;
 
-    std::vector<SwapchainInfo> m_colorSwapchainInfos = {};
-    std::vector<SwapchainInfo> m_depthSwapchainInfos = {};
+    // The Vulkan context the session renders with. The session cannot exist without it, so
+    // XRSystem creates it (in initialize()); the app (clay::BaseApp, through clay::AppXR)
+    // then takes ownership and destroys it. This pointer stays valid for the app's lifetime.
+    GraphicsContextXR* mpGraphicsContext_ = nullptr;
 
-    std::vector<XrEnvironmentBlendMode> m_applicationEnvironmentBlendModes = {XR_ENVIRONMENT_BLEND_MODE_OPAQUE, XR_ENVIRONMENT_BLEND_MODE_ADDITIVE};
-    std::vector<XrEnvironmentBlendMode> m_environmentBlendModes = {};
-    XrEnvironmentBlendMode m_environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM;
+    // Called when the active controllers change (XrEventDataInteractionProfileChanged).
+    std::function<void()> onInteractionProfileChanged;
 
-    XrSpace m_localSpace = XR_NULL_HANDLE;
+private:
+    void initializeLoader();
+    void createInstance();
+    void createDebugMessenger();
+    void logRuntime();
+    void querySystem();
+    void chooseViewConfiguration();
+    void chooseEnvironmentBlendMode();
+    void createSession();
+    void createReferenceSpaces();
+    void createSwapchains();
+    void createSwapchain(SwapchainInfo& info, int64_t format, XrSwapchainUsageFlags usage, bool isColor);
+    void destroySwapchain(SwapchainInfo& info);
+    void pollXrEvents();
+
+    android::Lifecycle mLifecycle_;
+
+    XrInstance mInstance_ = XR_NULL_HANDLE;
+    std::vector<std::string> mActiveInstanceExtensions_;
+    XrDebugUtilsMessengerEXT mDebugMessenger_ = XR_NULL_HANDLE;
+
+    XrSystemId mSystemId_ = XR_NULL_SYSTEM_ID;
+
+    XrSession mSession_ = XR_NULL_HANDLE;
+    XrSessionState mSessionState_ = XR_SESSION_STATE_UNKNOWN;
+    bool mApplicationRunning_ = true;
+    bool mSessionRunning_ = false;
+
+    XrViewConfigurationType mViewConfiguration_ = XR_VIEW_CONFIGURATION_TYPE_MAX_ENUM;
+    std::vector<XrViewConfigurationView> mViewConfigurationViews_;
+    XrEnvironmentBlendMode mEnvironmentBlendMode_ = XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM;
+
+    XrSpace mLocalSpace_ = XR_NULL_HANDLE;
     XrSpace mHeadSpace_ = XR_NULL_HANDLE;
 
-    // todo for now, have this make the graphics context but pass it to app
-    GraphicsContextXR* mpGraphicsContext_ = nullptr;
+    SwapchainInfo mColorSwapchain_;
+    SwapchainInfo mDepthSwapchain_;
 };
 
 } // namespace clay

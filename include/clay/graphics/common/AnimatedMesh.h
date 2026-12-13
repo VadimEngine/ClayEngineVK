@@ -57,7 +57,7 @@ public:
 
     ~AnimatedMesh();
 
-    void bindMesh(vk::CommandBuffer cmdBuffer);
+    void bind(vk::CommandBuffer cmdBuffer);
 
     vk::Buffer getVertexBuffer() const;
     vk::Buffer getIndexBuffer() const;

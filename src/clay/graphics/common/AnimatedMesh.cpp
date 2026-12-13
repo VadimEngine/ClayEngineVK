@@ -133,7 +133,7 @@ AnimatedMesh::~AnimatedMesh() {
     finalize();
 }
 
-void AnimatedMesh::bindMesh(vk::CommandBuffer cmdBuffer) {
+void AnimatedMesh::bind(vk::CommandBuffer cmdBuffer) {
     vk::Buffer vertexBuffers[] = {mVertexBuffer_};
     vk::DeviceSize offsets[] = {0};
     cmdBuffer.bindVertexBuffers(0, 1, vertexBuffers, offsets);

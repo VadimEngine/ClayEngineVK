@@ -1,315 +1,264 @@
 #ifdef CLAY_PLATFORM_XR
+// class
 #include "clay/application/xr/XRSystem.h"
-#include "clay/utils/common/Logger.h"
+// standard lib
 #include <algorithm>
+#include <cstring>
+#include <stdexcept>
+// clay
+#include "clay/graphics/xr/GraphicsContextXR.h"
+#include "clay/utils/common/Logger.h"
+#include "clay/utils/xr/UtilsXR.h"
 
 namespace clay {
 
-//static int32_t handleInputEvent(struct android_app* /*app*/, AInputEvent* inputEvent) {
-//    //return ImGui_ImplAndroid_HandleInputEvent(inputEvent);
-//}
+namespace {
 
-void XRSystem::AndroidAppHandleCmd(struct android_app *app, int32_t cmd) {
-    auto* appState = (AndroidAppState*) app->userData;
+const XrPosef kIdentityPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 
-    switch (cmd) {
-        // There is no APP_CMD_CREATE. The ANativeActivity creates the application thread from onCreate().
-        // The application thread then calls android_main().
-        case APP_CMD_START: {
-            break;
-        }
-        case APP_CMD_RESUME: {
-            appState->resumed = true;
-            break;
-        }
-        case APP_CMD_PAUSE: {
-            appState->resumed = false;
-            break;
-        }
-        case APP_CMD_STOP: {
-            break;
-        }
-        case APP_CMD_DESTROY: {
-            appState->nativeWindow = nullptr;
-            break;
-        }
-        case APP_CMD_INIT_WINDOW: {
-            appState->nativeWindow = app->window;
-            appState->windowInitialized = true;
-            break;
-        }
-        case APP_CMD_TERM_WINDOW: {
-            appState->nativeWindow = nullptr;
-            break;
-        }
+const char* sessionStateName(XrSessionState state) {
+    switch (state) {
+        case XR_SESSION_STATE_IDLE: return "IDLE";
+        case XR_SESSION_STATE_READY: return "READY";
+        case XR_SESSION_STATE_SYNCHRONIZED: return "SYNCHRONIZED";
+        case XR_SESSION_STATE_VISIBLE: return "VISIBLE (shown, no input focus)";
+        case XR_SESSION_STATE_FOCUSED: return "FOCUSED";
+        case XR_SESSION_STATE_STOPPING: return "STOPPING";
+        case XR_SESSION_STATE_LOSS_PENDING: return "LOSS_PENDING";
+        case XR_SESSION_STATE_EXITING: return "EXITING";
+        default: return "UNKNOWN";
     }
 }
 
-XRSystem::XRSystem(android_app* pAndroidApp) {
-    mpAndroidApp_ = pAndroidApp;
-    mpAndroidApp_->userData = &mAndroidAppState_;
-    mpAndroidApp_->onAppCmd = XRSystem::AndroidAppHandleCmd;
+void copyName(char* destination, size_t capacity, const std::string& name) {
+    std::strncpy(destination, name.c_str(), capacity - 1);
+    destination[capacity - 1] = '\0';
 }
 
+} // namespace
+
+XRSystem::XRSystem(android_app* pAndroidApp)
+    : mLifecycle_(pAndroidApp) {}
+
 void XRSystem::initialize() {
-    CreateInstance();
-    CreateDebugMessenger();
-    GetInstanceProperties();
-    GetSystemID();
-    GetViewConfigurationViews();
-    GetEnvironmentBlendModes();
-    CreateSession();
-    CreateReferenceSpace();
-    CreateSwapchains();
+    initializeLoader();
+    createInstance();
+    createDebugMessenger();
+    logRuntime();
+    querySystem();
+    chooseViewConfiguration();
+    chooseEnvironmentBlendMode();
+    createSession();
+    createReferenceSpaces();
+    createSwapchains();
     mpGraphicsContext_->CreateRenderPass(
-        {m_colorSwapchainInfos[0].swapchainFormat},
-        m_depthSwapchainInfos[0].swapchainFormat,
-        static_cast<uint32_t>(m_viewConfigurationViews.size())
+        {mColorSwapchain_.swapchainFormat},
+        mDepthSwapchain_.swapchainFormat,
+        getViewCount()
     );
 
-    while (!mAndroidAppState_.windowInitialized && m_applicationRunning) {
-        PollSystemEvents(); // allow state to update
-        PollEvents();
+    // The activity gets its window shortly after it starts: wait for it.
+    while (!mLifecycle_.hasHadWindow() && mApplicationRunning_) {
+        pollEvents();
     }
 }
 
 void XRSystem::finalize() {
-    DestroySwapchains();
-    DestroyReferenceSpace();
-    DestroyResources();
-    DestroySession();
-    DestroyDebugMessenger();
-    DestroyInstance();
+    if (mpGraphicsContext_ != nullptr && mSession_ != XR_NULL_HANDLE) {
+        // Nothing the session's images are used by may still be running on the GPU.
+        mpGraphicsContext_->getDevice().waitIdle();
+    }
+    destroySwapchain(mColorSwapchain_);
+    destroySwapchain(mDepthSwapchain_);
+    if (mLocalSpace_ != XR_NULL_HANDLE) {
+        OPENXR_CHECK(xrDestroySpace(mLocalSpace_), "Failed to destroy the local space")
+        mLocalSpace_ = XR_NULL_HANDLE;
+    }
+    if (mHeadSpace_ != XR_NULL_HANDLE) {
+        OPENXR_CHECK(xrDestroySpace(mHeadSpace_), "Failed to destroy the head space")
+        mHeadSpace_ = XR_NULL_HANDLE;
+    }
+    if (mSession_ != XR_NULL_HANDLE) {
+        OPENXR_CHECK(xrDestroySession(mSession_), "Failed to destroy the session")
+        mSession_ = XR_NULL_HANDLE;
+        mSessionRunning_ = false;
+    }
+    if (mDebugMessenger_ != XR_NULL_HANDLE) {
+        utils::destroyOpenXRDebugUtilsMessenger(mInstance_, mDebugMessenger_);
+        mDebugMessenger_ = XR_NULL_HANDLE;
+    }
+    if (mInstance_ != XR_NULL_HANDLE) {
+        OPENXR_CHECK(xrDestroyInstance(mInstance_), "Failed to destroy the instance")
+        mInstance_ = XR_NULL_HANDLE;
+    }
 }
 
-void XRSystem::PollSystemEvents() {
-    // Checks whether Android has requested that application should by destroyed.
-    if (mpAndroidApp_->destroyRequested != 0) {
-        m_applicationRunning = false;
+void XRSystem::pollEvents() {
+    // How long to wait for the OS: resumed -> not at all, a frame is due. Paused with the
+    // session still running -> the app doesn't render (see shouldRender), so wake a few
+    // times a second to pump the OpenXR events that end or resume the session. Paused with
+    // the session stopped -> sleep until the OS has something to say.
+    int timeoutMs = 0;
+    if (!mLifecycle_.isResumed()) {
+        timeoutMs = mSessionRunning_ ? 100 : -1;
+    }
+    if (!mLifecycle_.pollEvents(timeoutMs)) {
+        mApplicationRunning_ = false;
         return;
     }
-    while (true) {
-        // Poll and process the Android OS system events.
-        struct android_poll_source* source = nullptr;
-        int events = 0;
-        // The timeout depends on whether the application is active.
-        // Active (resumed, session running): don't wait, a frame is due. Session stopped and
-        // paused: sleep until an event. Paused while the session still runs: the app doesn't
-        // render then (see AppXR::Run), so wake a few times a second to pump the XR events
-        // that end or resume the session, instead of spinning.
-        int timeoutMilliseconds = 0;
-        if (mpAndroidApp_->destroyRequested == 0 && !mAndroidAppState_.resumed) {
-            timeoutMilliseconds = m_sessionRunning ? 100 : -1;
-        }
-        if (ALooper_pollOnce(timeoutMilliseconds, nullptr, &events, (void **) &source) >= 0) {
-            if (source != nullptr) {
-                // this calls mpAndroidApp_->onAppCmd
-                source->process(mpAndroidApp_, source);
-            }
-        } else {
-            break;
-        }
+    if (mInstance_ != XR_NULL_HANDLE) {
+        pollXrEvents();
     }
 }
 
-void XRSystem::CreateInstance() {
-    XrApplicationInfo AI;
-    strncpy(AI.applicationName, "ClayEngineVK XR Demo", XR_MAX_APPLICATION_NAME_SIZE);
-    AI.applicationVersion = 1;
-    strncpy(AI.engineName, "ClayEngineVK XR Demo", XR_MAX_ENGINE_NAME_SIZE);
-    AI.engineVersion = 1;
-    AI.apiVersion = XR_CURRENT_API_VERSION;
+bool XRSystem::isSessionActive() const {
+    return mSessionState_ == XR_SESSION_STATE_SYNCHRONIZED ||
+           mSessionState_ == XR_SESSION_STATE_VISIBLE ||
+           mSessionState_ == XR_SESSION_STATE_FOCUSED;
+}
 
-    m_instanceExtensions.emplace_back(XR_EXT_DEBUG_UTILS_EXTENSION_NAME);
-    m_instanceExtensions.emplace_back("XR_KHR_vulkan_enable");
-
-    // Get all the API Layers from the OpenXR runtime.
-    uint32_t apiLayerCount = 0;
-    std::vector <XrApiLayerProperties> apiLayerProperties;
-    OPENXR_CHECK(xrEnumerateApiLayerProperties(0, &apiLayerCount, nullptr),
-        "Failed to enumerate ApiLayerProperties.");
-    apiLayerProperties.resize(apiLayerCount, {XR_TYPE_API_LAYER_PROPERTIES});
-    OPENXR_CHECK(
-        xrEnumerateApiLayerProperties(apiLayerCount, &apiLayerCount, apiLayerProperties.data()),
-        "Failed to enumerate ApiLayerProperties.");
-
-    // Check the requested API layers against the ones from the OpenXR. If found add it to the Active API Layers.
-    for (auto &requestLayer: m_apiLayers) {
-        for (auto &layerProperty: apiLayerProperties) {
-            // strcmp returns 0 if the strings match.
-            if (strcmp(requestLayer.c_str(), layerProperty.layerName) != 0) {
-                continue;
-            } else {
-                m_activeAPILayers.push_back(requestLayer.c_str());
-                break;
-            }
-        }
+void XRSystem::initializeLoader() {
+    // On Android the loader must be told about the Java VM and the activity before
+    // anything else in OpenXR is called.
+    PFN_xrInitializeLoaderKHR initializeLoader = nullptr;
+    const bool found = OPENXR_OK(
+        xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", reinterpret_cast<PFN_xrVoidFunction*>(&initializeLoader)),
+        "Failed to find xrInitializeLoaderKHR");
+    if (!found || initializeLoader == nullptr) {
+        throw std::runtime_error("OpenXR loader: xrInitializeLoaderKHR is not available");
     }
+    const android_app* app = mLifecycle_.getApp();
+    XrLoaderInitInfoAndroidKHR loaderInfo{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+    loaderInfo.applicationVM = app->activity->vm;
+    loaderInfo.applicationContext = app->activity->clazz;
+    const bool initialized = OPENXR_OK(
+        initializeLoader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo)),
+        "Failed to initialize the OpenXR loader");
+    if (!initialized) {
+        throw std::runtime_error("OpenXR loader: initialization failed");
+    }
+}
 
-    // Get all the Instance Extensions from the OpenXR instance.
+void XRSystem::createInstance() {
+    XrApplicationInfo applicationInfo{};
+    copyName(applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, mApplicationName_);
+    applicationInfo.applicationVersion = 1;
+    copyName(applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "ClayEngineVK");
+    applicationInfo.engineVersion = 1;
+    applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
+
+    // What the runtime offers.
     uint32_t extensionCount = 0;
-    std::vector <XrExtensionProperties> extensionProperties;
     OPENXR_CHECK(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr),
-        "Failed to enumerate InstanceExtensionProperties.");
-    extensionProperties.resize(extensionCount, {XR_TYPE_EXTENSION_PROPERTIES});
-    OPENXR_CHECK(xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount,
-        extensionProperties.data()),
-        "Failed to enumerate InstanceExtensionProperties.");
+                 "Failed to count the instance extensions")
+    std::vector<XrExtensionProperties> available(extensionCount, {XR_TYPE_EXTENSION_PROPERTIES});
+    OPENXR_CHECK(xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount, available.data()),
+                 "Failed to enumerate the instance extensions")
+    const auto isAvailable = [&](const char* name) {
+        return std::any_of(available.begin(), available.end(), [&](const XrExtensionProperties& e) {
+            return std::strcmp(e.extensionName, name) == 0;
+        });
+    };
 
-    // Check the requested Instance Extensions against the ones from the OpenXR runtime.
-    // If an extension is found add it to Active Instance Extensions.
-    // Log error if the Instance Extension is not found.
-    for (auto &requestedInstanceExtension: m_instanceExtensions) {
-        bool found = false;
-        for (auto &extensionProperty: extensionProperties) {
-            // strcmp returns 0 if the strings match.
-            if (strcmp(requestedInstanceExtension.c_str(), extensionProperty.extensionName) != 0) {
-                continue;
-            } else {
-                m_activeInstanceExtensions.push_back(requestedInstanceExtension.c_str());
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            XR_TUT_LOG_ERROR("Failed to find OpenXR instance extension: " << requestedInstanceExtension);
-        }
+    // Required: rendering with Vulkan. Optional: the Android instance info some runtimes
+    // want, and (Debug builds) the runtime's debug messages.
+    mActiveInstanceExtensions_.clear();
+    if (!isAvailable(XR_KHR_VULKAN_ENABLE_EXTENSION_NAME)) {
+        throw std::runtime_error("The OpenXR runtime does not support " XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
     }
+    mActiveInstanceExtensions_.emplace_back(XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
+    const bool androidCreateInfo = isAvailable(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+    if (androidCreateInfo) {
+        mActiveInstanceExtensions_.emplace_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+    }
+#ifndef NDEBUG
+    if (isAvailable(XR_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        mActiveInstanceExtensions_.emplace_back(XR_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+#endif
+    std::vector<const char*> extensionNames;
+    for (const std::string& name : mActiveInstanceExtensions_) extensionNames.push_back(name.c_str());
 
-    // Fill out an XrInstanceCreateInfo structure and create an XrInstance.
-    XrInstanceCreateInfo instanceCI{XR_TYPE_INSTANCE_CREATE_INFO};
-    instanceCI.createFlags = 0;
-    instanceCI.applicationInfo = AI;
-    instanceCI.enabledApiLayerCount = static_cast<uint32_t>(m_activeAPILayers.size());
-    instanceCI.enabledApiLayerNames = m_activeAPILayers.data();
-    instanceCI.enabledExtensionCount = static_cast<uint32_t>(m_activeInstanceExtensions.size());
-    instanceCI.enabledExtensionNames = m_activeInstanceExtensions.data();
-    OPENXR_CHECK(xrCreateInstance(&instanceCI, &m_xrInstance), "Failed to create Instance.");
-}
+    XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+    androidInfo.applicationVM = mLifecycle_.getApp()->activity->vm;
+    androidInfo.applicationActivity = mLifecycle_.getApp()->activity->clazz;
 
-void XRSystem::DestroyInstance() {
-    OPENXR_CHECK(xrDestroyInstance(m_xrInstance), "Failed to destroy Instance.");
-}
-
-void XRSystem::CreateDebugMessenger() {
-    // Check that "XR_EXT_debug_utils" is in the active Instance Extensions before creating an XrDebugUtilsMessengerEXT.
-    if (IsStringInVector(m_activeInstanceExtensions, XR_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
-        m_debugUtilsMessenger = CreateOpenXRDebugUtilsMessenger(m_xrInstance);  // From OpenXRDebugUtils.h.
+    XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
+    createInfo.next = androidCreateInfo ? &androidInfo : nullptr;
+    createInfo.applicationInfo = applicationInfo;
+    createInfo.enabledExtensionCount = static_cast<uint32_t>(extensionNames.size());
+    createInfo.enabledExtensionNames = extensionNames.data();
+    const bool created = OPENXR_OK(xrCreateInstance(&createInfo, &mInstance_), "Failed to create the instance");
+    if (!created) {
+        throw std::runtime_error("OpenXR: could not create the instance (is an OpenXR runtime active?)");
     }
 }
 
-void XRSystem::DestroyDebugMessenger() {
-    // Check that "XR_EXT_debug_utils" is in the active Instance Extensions before destroying the XrDebugUtilsMessengerEXT.
-    if (m_debugUtilsMessenger != XR_NULL_HANDLE) {
-        DestroyOpenXRDebugUtilsMessenger(m_xrInstance, m_debugUtilsMessenger);  // From OpenXRDebugUtils.h.
+void XRSystem::createDebugMessenger() {
+    const bool enabled = std::find(mActiveInstanceExtensions_.begin(), mActiveInstanceExtensions_.end(),
+                                   XR_EXT_DEBUG_UTILS_EXTENSION_NAME) != mActiveInstanceExtensions_.end();
+    if (enabled) {
+        mDebugMessenger_ = utils::createOpenXRDebugUtilsMessenger(mInstance_);
     }
 }
 
-void XRSystem::GetInstanceProperties() {
-    // Get the instance's properties and log the runtime name and version.
-    XrInstanceProperties instanceProperties{XR_TYPE_INSTANCE_PROPERTIES};
-    OPENXR_CHECK(xrGetInstanceProperties(m_xrInstance, &instanceProperties),
-        "Failed to get InstanceProperties.");
-
-    XR_TUT_LOG("OpenXR Runtime: " << instanceProperties.runtimeName << " - "
-                                  << XR_VERSION_MAJOR(instanceProperties.runtimeVersion) << "."
-                                  << XR_VERSION_MINOR(instanceProperties.runtimeVersion) << "."
-                                  << XR_VERSION_PATCH(instanceProperties.runtimeVersion));
+void XRSystem::logRuntime() {
+    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+    if (OPENXR_OK(xrGetInstanceProperties(mInstance_, &properties), "Failed to get the instance properties")) {
+        LOG_I("OpenXR runtime: %s %d.%d.%d", properties.runtimeName,
+              static_cast<int>(XR_VERSION_MAJOR(properties.runtimeVersion)),
+              static_cast<int>(XR_VERSION_MINOR(properties.runtimeVersion)),
+              static_cast<int>(XR_VERSION_PATCH(properties.runtimeVersion)));
+    }
 }
 
-void XRSystem::GetSystemID() {
-    // Get the XrSystemId from the instance and the supplied XrFormFactor.
-    XrSystemGetInfo systemGI{XR_TYPE_SYSTEM_GET_INFO};
-    systemGI.formFactor = m_formFactor;
-    OPENXR_CHECK(xrGetSystem(m_xrInstance, &systemGI, &m_systemID), "Failed to get SystemID.");
-
-    // Get the System's properties for some general information about the hardware and the vendor.
-    OPENXR_CHECK(
-        xrGetSystemProperties(m_xrInstance, m_systemID, &m_systemProperties),
-        "Failed to get SystemProperties."
-    );
+void XRSystem::querySystem() {
+    XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
+    systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    const bool found = OPENXR_OK(xrGetSystem(mInstance_, &systemInfo, &mSystemId_), "Failed to get the system");
+    if (!found) {
+        throw std::runtime_error("OpenXR: no head-mounted display system");
+    }
+    XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+    if (OPENXR_OK(xrGetSystemProperties(mInstance_, mSystemId_, &properties), "Failed to get the system properties")) {
+        LOG_I("OpenXR system: %s", properties.systemName);
+    }
 }
 
-void XRSystem::GetEnvironmentBlendModes() {
-    // Retrieves the available blend modes. The first call gets the count of the array that will be returned. The next call fills out the array.
-    uint32_t environmentBlendModeCount = 0;
-    OPENXR_CHECK(
-        xrEnumerateEnvironmentBlendModes(m_xrInstance, m_systemID, m_viewConfiguration, 0, &environmentBlendModeCount, nullptr),
-        "Failed to enumerate EnvironmentBlend Modes."
-    )
-    m_environmentBlendModes.resize(environmentBlendModeCount);
-    OPENXR_CHECK(
-        xrEnumerateEnvironmentBlendModes(
-            m_xrInstance,
-            m_systemID,
-            m_viewConfiguration,
-            environmentBlendModeCount,
-            &environmentBlendModeCount,
-            m_environmentBlendModes.data()
-        ),
-        "Failed to enumerate EnvironmentBlend Modes."
-    )
+void XRSystem::chooseViewConfiguration() {
+    uint32_t count = 0;
+    OPENXR_CHECK(xrEnumerateViewConfigurations(mInstance_, mSystemId_, 0, &count, nullptr),
+                 "Failed to count the view configurations")
+    std::vector<XrViewConfigurationType> supported(count);
+    OPENXR_CHECK(xrEnumerateViewConfigurations(mInstance_, mSystemId_, count, &count, supported.data()),
+                 "Failed to enumerate the view configurations")
 
-    // Pick the first application supported blend mode supported by the hardware.
-    for (const XrEnvironmentBlendMode &environmentBlendMode: m_applicationEnvironmentBlendModes) {
-        if (std::find(m_environmentBlendModes.begin(), m_environmentBlendModes.end(),
-            environmentBlendMode) != m_environmentBlendModes.end()) {
-            m_environmentBlendMode = environmentBlendMode;
+    // The first one the application wants that the device supports.
+    for (const XrViewConfigurationType wanted : mApplicationViewConfigurations_) {
+        if (std::find(supported.begin(), supported.end(), wanted) != supported.end()) {
+            mViewConfiguration_ = wanted;
             break;
         }
     }
-    if (m_environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM) {
-        XR_TUT_LOG_ERROR(
-            "Failed to find a compatible blend mode. Defaulting to XR_ENVIRONMENT_BLEND_MODE_OPAQUE.");
-        m_environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    }
-}
-
-void XRSystem::GetViewConfigurationViews() {
-    // Gets the View Configuration Types. The first call gets the count of the array that will be returned. The next call fills out the array.
-    uint32_t viewConfigurationCount = 0;
-    OPENXR_CHECK(xrEnumerateViewConfigurations(m_xrInstance, m_systemID, 0, &viewConfigurationCount,
-        nullptr),
-        "Failed to enumerate View Configurations.");
-    m_viewConfigurations.resize(viewConfigurationCount);
-    OPENXR_CHECK(xrEnumerateViewConfigurations(m_xrInstance, m_systemID, viewConfigurationCount,
-        &viewConfigurationCount,
-        m_viewConfigurations.data()),
-        "Failed to enumerate View Configurations.");
-
-    // Pick the first application supported View Configuration Type con supported by the hardware.
-    for (const XrViewConfigurationType &viewConfiguration: m_applicationViewConfigurations) {
-        if (std::find(m_viewConfigurations.begin(), m_viewConfigurations.end(),
-            viewConfiguration) != m_viewConfigurations.end()) {
-            m_viewConfiguration = viewConfiguration;
-            break;
-        }
-    }
-    if (m_viewConfiguration == XR_VIEW_CONFIGURATION_TYPE_MAX_ENUM) {
-        std::cerr
-            << "Failed to find a view configuration type. Defaulting to XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO."
-            << std::endl;
-        m_viewConfiguration = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    if (mViewConfiguration_ == XR_VIEW_CONFIGURATION_TYPE_MAX_ENUM) {
+        LOG_W("OpenXR: none of the wanted view configurations is supported; using primary stereo");
+        mViewConfiguration_ = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     }
 
-    // Gets the View Configuration Views. The first call gets the count of the array that will be returned. The next call fills out the array.
-    uint32_t viewConfigurationViewCount = 0;
-    OPENXR_CHECK(xrEnumerateViewConfigurationViews(m_xrInstance, m_systemID, m_viewConfiguration, 0,
-        &viewConfigurationViewCount, nullptr),
-        "Failed to enumerate ViewConfiguration Views.");
-    m_viewConfigurationViews.resize(viewConfigurationViewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
-    OPENXR_CHECK(
-        xrEnumerateViewConfigurationViews(
-            m_xrInstance, m_systemID, m_viewConfiguration,
-            viewConfigurationViewCount,
-            &viewConfigurationViewCount,
-            m_viewConfigurationViews.data()
-        ),
-        "Failed to enumerate ViewConfiguration Views."
-    )
+    uint32_t viewCount = 0;
+    OPENXR_CHECK(xrEnumerateViewConfigurationViews(mInstance_, mSystemId_, mViewConfiguration_, 0, &viewCount, nullptr),
+                 "Failed to count the view configuration views")
+    mViewConfigurationViews_.assign(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    OPENXR_CHECK(xrEnumerateViewConfigurationViews(mInstance_, mSystemId_, mViewConfiguration_, viewCount,
+                                                   &viewCount, mViewConfigurationViews_.data()),
+                 "Failed to enumerate the view configuration views")
+    if (mViewConfigurationViews_.empty()) {
+        throw std::runtime_error("OpenXR: the view configuration has no views");
+    }
 
-    // The rendered eye size: recommended x scale, within the runtime's maximum.
-    const XrViewConfigurationView& view = m_viewConfigurationViews[0];
+    // The rendered eye size: recommended x scale, within the runtime's maximum. All views
+    // of a stereo device share one size (view 0's is used).
+    const XrViewConfigurationView& view = mViewConfigurationViews_[0];
     const float scale = std::max(mResolutionScale_, 0.1f);
     mEyeWidth_ = std::min(view.maxImageRectWidth, static_cast<uint32_t>(view.recommendedImageRectWidth * scale + 0.5f));
     mEyeHeight_ = std::min(view.maxImageRectHeight, static_cast<uint32_t>(view.recommendedImageRectHeight * scale + 0.5f));
@@ -318,292 +267,188 @@ void XRSystem::GetViewConfigurationViews() {
           view.maxImageRectWidth, view.maxImageRectHeight, scale, mEyeWidth_, mEyeHeight_);
 }
 
-void XRSystem::CreateSession() {
-    // Create an XrSessionCreateInfo structure.
-    XrSessionCreateInfo sessionCI{XR_TYPE_SESSION_CREATE_INFO};
+void XRSystem::chooseEnvironmentBlendMode() {
+    uint32_t count = 0;
+    OPENXR_CHECK(xrEnumerateEnvironmentBlendModes(mInstance_, mSystemId_, mViewConfiguration_, 0, &count, nullptr),
+                 "Failed to count the environment blend modes")
+    std::vector<XrEnvironmentBlendMode> supported(count);
+    OPENXR_CHECK(xrEnumerateEnvironmentBlendModes(mInstance_, mSystemId_, mViewConfiguration_, count, &count, supported.data()),
+                 "Failed to enumerate the environment blend modes")
 
-    mpGraphicsContext_ = new GraphicsContextXR(m_xrInstance, m_systemID);
-    // Fill out the XrSessionCreateInfo structure and create an XrSession.
-    sessionCI.next = mpGraphicsContext_->GetGraphicsBinding();
-    sessionCI.createFlags = 0;
-    sessionCI.systemId = m_systemID;
-
-    OPENXR_CHECK(xrCreateSession(m_xrInstance, &sessionCI, &m_session), "Failed to create Session.");
-}
-
-void XRSystem::DestroySession() {
-    OPENXR_CHECK(xrDestroySession(m_session), "Failed to destroy Session.");
-}
-
-void XRSystem::DestroyResources() {
-
-}
-
-void XRSystem::PollEvents() {
-    // Poll OpenXR for a new event.
-    XrEventDataBuffer eventData{XR_TYPE_EVENT_DATA_BUFFER};
-    auto XrPollEvents = [&]() -> bool {
-        eventData = {XR_TYPE_EVENT_DATA_BUFFER};
-        return xrPollEvent(m_xrInstance, &eventData) == XR_SUCCESS;
-    };
-
-    while (XrPollEvents()) {
-        switch (eventData.type) {
-            // Log the number of lost events from the runtime.
-            case XR_TYPE_EVENT_DATA_EVENTS_LOST: {
-                XrEventDataEventsLost *eventsLost = reinterpret_cast<XrEventDataEventsLost *>(&eventData);
-                XR_TUT_LOG("OPENXR: Events Lost: " << eventsLost->lostEventCount);
-                break;
-            }
-                // Log that an instance loss is pending and shutdown the application.
-            case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: {
-                XrEventDataInstanceLossPending *instanceLossPending = reinterpret_cast<XrEventDataInstanceLossPending *>(&eventData);
-                XR_TUT_LOG("OPENXR: Instance Loss Pending at: " << instanceLossPending->lossTime);
-                m_sessionRunning = false;
-                m_applicationRunning = false;
-                break;
-            }
-                // Log that the interaction profile has changed.
-            case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: {
-                XrEventDataInteractionProfileChanged *interactionProfileChanged = reinterpret_cast<XrEventDataInteractionProfileChanged *>(&eventData);
-                XR_TUT_LOG("OPENXR: Interaction Profile changed for Session: "
-                               << interactionProfileChanged->session);
-                if (interactionProfileChanged->session != m_session) {
-                    XR_TUT_LOG("XrEventDataInteractionProfileChanged for unknown Session");
-                    break;
-                }
-                // mInputHandler_.recordCurrentBindings(); // TODO fix this
-                break;
-            }
-                // Log that there's a reference space change pending.
-            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
-                XrEventDataReferenceSpaceChangePending *referenceSpaceChangePending = reinterpret_cast<XrEventDataReferenceSpaceChangePending *>(&eventData);
-                XR_TUT_LOG("OPENXR: Reference Space Change pending for Session: "
-                               << referenceSpaceChangePending->session);
-                if (referenceSpaceChangePending->session != m_session) {
-                    XR_TUT_LOG("XrEventDataReferenceSpaceChangePending for unknown Session");
-                    break;
-                }
-                break;
-            }
-                // Session State changes:
-            case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
-                XrEventDataSessionStateChanged *sessionStateChanged = reinterpret_cast<XrEventDataSessionStateChanged *>(&eventData);
-                if (sessionStateChanged->session != m_session) {
-                    XR_TUT_LOG("XrEventDataSessionStateChanged for unknown Session");
-                    break;
-                }
-
-                if (sessionStateChanged->state == XR_SESSION_STATE_READY) {
-                    // SessionState is ready. Begin the XrSession using the XrViewConfigurationType.
-                    XrSessionBeginInfo sessionBeginInfo{XR_TYPE_SESSION_BEGIN_INFO};
-                    sessionBeginInfo.primaryViewConfigurationType = m_viewConfiguration;
-                    OPENXR_CHECK(xrBeginSession(m_session, &sessionBeginInfo),
-                        "Failed to begin Session.");
-                    m_sessionRunning = true;
-                }
-                if (sessionStateChanged->state == XR_SESSION_STATE_STOPPING) {
-                    // SessionState is stopping. End the XrSession.
-                    OPENXR_CHECK(xrEndSession(m_session), "Failed to end Session.");
-                    m_sessionRunning = false;
-                }
-                if (sessionStateChanged->state == XR_SESSION_STATE_EXITING) {
-                    // SessionState is exiting. Exit the application.
-                    m_sessionRunning = false;
-                    m_applicationRunning = false;
-                }
-                if (sessionStateChanged->state == XR_SESSION_STATE_LOSS_PENDING) {
-                    // SessionState is loss pending. Exit the application.
-                    // It's possible to try a reestablish an XrInstance and XrSession, but we will simply exit here.
-                    m_sessionRunning = false;
-                    m_applicationRunning = false;
-                }
-                // Store state for reference across the application.
-                m_sessionState = sessionStateChanged->state;
-                break;
-            }
-            default: {
-                break;
-            }
+    for (const XrEnvironmentBlendMode wanted : mApplicationEnvironmentBlendModes_) {
+        if (std::find(supported.begin(), supported.end(), wanted) != supported.end()) {
+            mEnvironmentBlendMode_ = wanted;
+            break;
         }
     }
-}
-
-void XRSystem::CreateReferenceSpace() {
-    // Fill out an XrReferenceSpaceCreateInfo structure and create a reference XrSpace, specifying a Local space with an identity pose as the origin.
-    XrReferenceSpaceCreateInfo referenceSpaceCI{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    referenceSpaceCI.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-    referenceSpaceCI.poseInReferenceSpace = {{0.0f, 0.0f, 0.0f, 1.0f},
-                                             {0.0f, 0.0f, 0.0f}};
-    OPENXR_CHECK(
-        xrCreateReferenceSpace(m_session, &referenceSpaceCI, &m_localSpace),
-        "Failed to create ReferenceSpace."
-    )
-
-    // Create the Head space (View space)
-    XrReferenceSpaceCreateInfo headSpaceCI{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    headSpaceCI.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-    headSpaceCI.poseInReferenceSpace = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
-    XrResult headSpaceResult = xrCreateReferenceSpace(m_session, &headSpaceCI, &mHeadSpace_);
-    if (XR_FAILED(headSpaceResult)) {
-        // LOG_E("Failed to create Head space: %d", headSpaceResult);
-        return;
+    if (mEnvironmentBlendMode_ == XR_ENVIRONMENT_BLEND_MODE_MAX_ENUM) {
+        LOG_W("OpenXR: none of the wanted blend modes is supported; using opaque");
+        mEnvironmentBlendMode_ = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     }
 }
 
-void XRSystem::DestroyReferenceSpace() {
-    OPENXR_CHECK(xrDestroySpace(m_localSpace), "Failed to destroy Space.")
-    OPENXR_CHECK(xrDestroySpace(mHeadSpace_), "Failed to destroy Space.")
+void XRSystem::createSession() {
+    // The session is bound to the Vulkan device it renders with, so that comes first. The
+    // app takes ownership of it afterwards (see mpGraphicsContext_).
+    mpGraphicsContext_ = new GraphicsContextXR(mInstance_, mSystemId_);
+
+    XrSessionCreateInfo createInfo{XR_TYPE_SESSION_CREATE_INFO};
+    createInfo.next = mpGraphicsContext_->GetGraphicsBinding();
+    createInfo.systemId = mSystemId_;
+    const bool created = OPENXR_OK(xrCreateSession(mInstance_, &createInfo, &mSession_), "Failed to create the session");
+    if (!created) {
+        throw std::runtime_error("OpenXR: could not create the session");
+    }
 }
 
-void XRSystem::CreateSwapchains() {
-    // Get the supported swapchain formats as an array of int64_t and ordered by runtime preference.
+void XRSystem::createReferenceSpaces() {
+    // Local: the play space (origin where the headset was when the app started).
+    XrReferenceSpaceCreateInfo localInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    localInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    localInfo.poseInReferenceSpace = kIdentityPose;
+    OPENXR_CHECK(xrCreateReferenceSpace(mSession_, &localInfo, &mLocalSpace_), "Failed to create the local space")
+
+    // View: the head.
+    XrReferenceSpaceCreateInfo headInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    headInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    headInfo.poseInReferenceSpace = kIdentityPose;
+    OPENXR_CHECK(xrCreateReferenceSpace(mSession_, &headInfo, &mHeadSpace_), "Failed to create the head space")
+}
+
+void XRSystem::createSwapchains() {
+    // The formats the runtime supports, in its order of preference.
     uint32_t formatCount = 0;
-    OPENXR_CHECK(xrEnumerateSwapchainFormats(m_session, 0, &formatCount, nullptr),
-        "Failed to enumerate Swapchain Formats");
+    OPENXR_CHECK(xrEnumerateSwapchainFormats(mSession_, 0, &formatCount, nullptr), "Failed to count the swapchain formats")
     std::vector<int64_t> formats(formatCount);
-    OPENXR_CHECK(
-        xrEnumerateSwapchainFormats(m_session, formatCount, &formatCount, formats.data()),
-        "Failed to enumerate Swapchain Formats"
-    );
-    if (mpGraphicsContext_->SelectDepthSwapchainFormat(formats) == 0) {
-        std::cerr << "Failed to find depth format for Swapchain." << std::endl;
-        DEBUG_BREAK;
+    OPENXR_CHECK(xrEnumerateSwapchainFormats(mSession_, formatCount, &formatCount, formats.data()),
+                 "Failed to enumerate the swapchain formats")
+
+    const int64_t colorFormat = mpGraphicsContext_->SelectColorSwapchainFormat(formats);
+    const int64_t depthFormat = mpGraphicsContext_->SelectDepthSwapchainFormat(formats);
+    if (colorFormat == 0 || depthFormat == 0) {
+        throw std::runtime_error("OpenXR: the runtime offers no usable color/depth swapchain format");
     }
 
-    // Multiview: ONE color and ONE depth swapchain whose images are arrays with a layer per
-    // view (eye). The stereo render pass draws all layers at once; each projection view
-    // points at its layer through subImage.imageArrayIndex. All views of a stereo device
-    // share one size (view 0's is used).
-    const uint32_t viewCount = static_cast<uint32_t>(m_viewConfigurationViews.size());
-    m_colorSwapchainInfos.resize(1);
-    m_depthSwapchainInfos.resize(1);
+    createSwapchain(mColorSwapchain_, colorFormat,
+                    XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT, true);
+    createSwapchain(mDepthSwapchain_, depthFormat,
+                    XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false);
+}
 
-    for (size_t i = 0; i < 1; i++) {
-        SwapchainInfo &colorSwapchainInfo = m_colorSwapchainInfos[i];
-        SwapchainInfo &depthSwapchainInfo = m_depthSwapchainInfos[i];
+void XRSystem::createSwapchain(SwapchainInfo& info, int64_t format, XrSwapchainUsageFlags usage, bool isColor) {
+    // Multiview: the images are arrays with a layer per view (eye); the stereo render pass
+    // draws all layers at once, and each projection view points at its layer through
+    // subImage.imageArrayIndex.
+    const uint32_t viewCount = getViewCount();
 
-        // Fill out an XrSwapchainCreateInfo structure and create an XrSwapchain.
-        // Color.
-        XrSwapchainCreateInfo swapchainCI{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        swapchainCI.createFlags = 0;
-        swapchainCI.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-        swapchainCI.format = mpGraphicsContext_->SelectColorSwapchainFormat(formats); // Use GraphicsAPI to select the first compatible format.
-        swapchainCI.sampleCount = m_viewConfigurationViews[i].recommendedSwapchainSampleCount;  // Use the recommended values from the XrViewConfigurationView.
-        swapchainCI.width = mEyeWidth_;
-        swapchainCI.height = mEyeHeight_;
-        swapchainCI.faceCount = 1;
-        swapchainCI.arraySize = viewCount;
-        swapchainCI.mipCount = 1;
-        OPENXR_CHECK(
-            xrCreateSwapchain(m_session, &swapchainCI, &colorSwapchainInfo.swapchain),
-            "Failed to create Color Swapchain"
-        );
-        colorSwapchainInfo.swapchainFormat = swapchainCI.format;  // Save the swapchain format for later use.
+    XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    createInfo.usageFlags = usage;
+    createInfo.format = format;
+    createInfo.sampleCount = mViewConfigurationViews_[0].recommendedSwapchainSampleCount;
+    createInfo.width = mEyeWidth_;
+    createInfo.height = mEyeHeight_;
+    createInfo.faceCount = 1;
+    createInfo.arraySize = viewCount;
+    createInfo.mipCount = 1;
+    const bool created = OPENXR_OK(xrCreateSwapchain(mSession_, &createInfo, &info.swapchain),
+                                      isColor ? "Failed to create the color swapchain" : "Failed to create the depth swapchain");
+    if (!created) {
+        throw std::runtime_error("OpenXR: could not create a swapchain");
+    }
+    info.swapchainFormat = format;
 
-        // Depth.
-        swapchainCI.createFlags = 0;
-        swapchainCI.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-        swapchainCI.format = mpGraphicsContext_->SelectDepthSwapchainFormat(formats);          // Use GraphicsAPI to select the first compatible format.
-        swapchainCI.sampleCount = m_viewConfigurationViews[i].recommendedSwapchainSampleCount;  // Use the recommended values from the XrViewConfigurationView.
-        swapchainCI.width = mEyeWidth_;
-        swapchainCI.height = mEyeHeight_;
-        swapchainCI.faceCount = 1;
-        swapchainCI.arraySize = viewCount;
-        swapchainCI.mipCount = 1;
-        OPENXR_CHECK(
-            xrCreateSwapchain(m_session, &swapchainCI, &depthSwapchainInfo.swapchain),
-            "Failed to create Depth Swapchain"
-        )
-        depthSwapchainInfo.swapchainFormat = swapchainCI.format;  // Save the swapchain format for later use.
+    // The swapchain's images, and a view of each covering every layer.
+    uint32_t imageCount = 0;
+    OPENXR_CHECK(xrEnumerateSwapchainImages(info.swapchain, 0, &imageCount, nullptr), "Failed to count the swapchain images")
+    XrSwapchainImageBaseHeader* images = mpGraphicsContext_->AllocateSwapchainImageData(
+        info.swapchain,
+        isColor ? GraphicsContextXR::SwapchainType::COLOR : GraphicsContextXR::SwapchainType::DEPTH,
+        imageCount);
+    OPENXR_CHECK(xrEnumerateSwapchainImages(info.swapchain, imageCount, &imageCount, images),
+                 "Failed to enumerate the swapchain images")
 
-        // Get the number of images in the color/depth swapchain and allocate Swapchain image data via GraphicsAPI to store the returned array.
-        uint32_t colorSwapchainImageCount = 0;
-        OPENXR_CHECK(
-            xrEnumerateSwapchainImages(
-                colorSwapchainInfo.swapchain,
-                0,
-                &colorSwapchainImageCount,
-                nullptr
-            ),
-            "Failed to enumerate Color Swapchain Images."
-        );
-        XrSwapchainImageBaseHeader *colorSwapchainImages = mpGraphicsContext_->AllocateSwapchainImageData(
-            colorSwapchainInfo.swapchain, clay::GraphicsContextXR::SwapchainType::COLOR,
-            colorSwapchainImageCount);
-        OPENXR_CHECK(
-            xrEnumerateSwapchainImages(colorSwapchainInfo.swapchain, colorSwapchainImageCount, &colorSwapchainImageCount, colorSwapchainImages),
-            "Failed to enumerate Color Swapchain Images."
-        )
-
-        uint32_t depthSwapchainImageCount = 0;
-        OPENXR_CHECK(
-            xrEnumerateSwapchainImages(depthSwapchainInfo.swapchain, 0, &depthSwapchainImageCount, nullptr),
-            "Failed to enumerate Depth Swapchain Images."
-        )
-        XrSwapchainImageBaseHeader *depthSwapchainImages = mpGraphicsContext_->AllocateSwapchainImageData(
-            depthSwapchainInfo.swapchain, clay::GraphicsContextXR::SwapchainType::DEPTH,
-            depthSwapchainImageCount);
-        OPENXR_CHECK(
-            xrEnumerateSwapchainImages(
-                depthSwapchainInfo.swapchain,
-                depthSwapchainImageCount,
-                &depthSwapchainImageCount,
-                depthSwapchainImages
-            ),
-            "Failed to enumerate Depth Swapchain Images."
-        );
-
-        // Per image in the swapchains, fill out a clay::GraphicsContextXR::ImageViewCreateInfo structure and create a color/depth image view.
-        for (uint32_t j = 0; j < colorSwapchainImageCount; j++) {
-            clay::GraphicsContextXR::ImageViewCreateInfo imageViewCI{};
-            imageViewCI.image = mpGraphicsContext_->GetSwapchainImage(colorSwapchainInfo.swapchain, j);
-            imageViewCI.type = clay::GraphicsContextXR::ImageViewCreateInfo::Type::RTV;
-            imageViewCI.view = vk::ImageViewType::e2DArray;
-            imageViewCI.format = (vk::Format) colorSwapchainInfo.swapchainFormat;
-            imageViewCI.aspect = vk::ImageAspectFlagBits::eColor;
-            imageViewCI.baseMipLevel = 0;
-            imageViewCI.levelCount = 1;
-            imageViewCI.baseArrayLayer = 0;
-            imageViewCI.layerCount = viewCount;
-            colorSwapchainInfo.imageViews.push_back(mpGraphicsContext_->CreateImageView(imageViewCI));
-        }
-        for (uint32_t j = 0; j < depthSwapchainImageCount; j++) {
-            clay::GraphicsContextXR::ImageViewCreateInfo imageViewCI{};
-            imageViewCI.image = mpGraphicsContext_->GetSwapchainImage(depthSwapchainInfo.swapchain, j);
-            imageViewCI.type = clay::GraphicsContextXR::ImageViewCreateInfo::Type::DSV;
-            imageViewCI.view = vk::ImageViewType::e2DArray;
-            imageViewCI.format = (vk::Format) depthSwapchainInfo.swapchainFormat;
-            imageViewCI.aspect = vk::ImageAspectFlagBits::eDepth;
-            imageViewCI.baseMipLevel = 0;
-            imageViewCI.levelCount = 1;
-            imageViewCI.baseArrayLayer = 0;
-            imageViewCI.layerCount = viewCount;
-            depthSwapchainInfo.imageViews.push_back(mpGraphicsContext_->CreateImageView(imageViewCI));
-        }
+    for (uint32_t i = 0; i < imageCount; ++i) {
+        GraphicsContextXR::ImageViewCreateInfo viewInfo{};
+        viewInfo.image = mpGraphicsContext_->GetSwapchainImage(info.swapchain, i);
+        viewInfo.type = isColor ? GraphicsContextXR::ImageViewCreateInfo::Type::RTV
+                                : GraphicsContextXR::ImageViewCreateInfo::Type::DSV;
+        viewInfo.view = vk::ImageViewType::e2DArray;
+        viewInfo.format = static_cast<vk::Format>(format);
+        viewInfo.aspect = isColor ? vk::ImageAspectFlagBits::eColor : vk::ImageAspectFlagBits::eDepth;
+        viewInfo.baseMipLevel = 0;
+        viewInfo.levelCount = 1;
+        viewInfo.baseArrayLayer = 0;
+        viewInfo.layerCount = viewCount;
+        info.imageViews.push_back(mpGraphicsContext_->CreateImageView(viewInfo));
     }
 }
 
-void XRSystem::DestroySwapchains() {
-    for (size_t i = 0; i < m_colorSwapchainInfos.size(); i++) {
-        SwapchainInfo &colorSwapchainInfo = m_colorSwapchainInfos[i];
-        SwapchainInfo &depthSwapchainInfo = m_depthSwapchainInfos[i];
+void XRSystem::destroySwapchain(SwapchainInfo& info) {
+    if (info.swapchain == XR_NULL_HANDLE) return;
+    for (VkImageView& imageView : info.imageViews) {
+        mpGraphicsContext_->DestroyImageView(imageView);
+    }
+    info.imageViews.clear();
+    mpGraphicsContext_->FreeSwapchainImageData(info.swapchain);
+    OPENXR_CHECK(xrDestroySwapchain(info.swapchain), "Failed to destroy a swapchain")
+    info.swapchain = XR_NULL_HANDLE;
+}
 
-        // Destroy the color and depth image views from GraphicsAPI.
-        for (auto &imageView: colorSwapchainInfo.imageViews) {
-            mpGraphicsContext_->DestroyImageView(imageView);
+void XRSystem::pollXrEvents() {
+    XrEventDataBuffer eventData{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(mInstance_, &eventData) == XR_SUCCESS) {
+        switch (eventData.type) {
+            case XR_TYPE_EVENT_DATA_EVENTS_LOST: {
+                const auto* lost = reinterpret_cast<const XrEventDataEventsLost*>(&eventData);
+                LOG_W("OpenXR: %u events lost", lost->lostEventCount);
+                break;
+            }
+            case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: {
+                LOG_W("OpenXR: the instance is about to be lost; quitting");
+                mSessionRunning_ = false;
+                mApplicationRunning_ = false;
+                break;
+            }
+            case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: {
+                const auto* changed = reinterpret_cast<const XrEventDataInteractionProfileChanged*>(&eventData);
+                if (changed->session == mSession_ && onInteractionProfileChanged) {
+                    onInteractionProfileChanged();
+                }
+                break;
+            }
+            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
+                // E.g. the user recentred: poses in the local space jump, nothing to redo here.
+                LOG_I("OpenXR: reference space change pending");
+                break;
+            }
+            case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+                const auto* changed = reinterpret_cast<const XrEventDataSessionStateChanged*>(&eventData);
+                if (changed->session != mSession_) break;
+                LOG_I("OpenXR: session state -> %s", sessionStateName(changed->state));
+
+                if (changed->state == XR_SESSION_STATE_READY) {
+                    XrSessionBeginInfo beginInfo{XR_TYPE_SESSION_BEGIN_INFO};
+                    beginInfo.primaryViewConfigurationType = mViewConfiguration_;
+                    if (OPENXR_OK(xrBeginSession(mSession_, &beginInfo), "Failed to begin the session")) {
+                        mSessionRunning_ = true;
+                    }
+                } else if (changed->state == XR_SESSION_STATE_STOPPING) {
+                    OPENXR_CHECK(xrEndSession(mSession_), "Failed to end the session")
+                    mSessionRunning_ = false;
+                } else if (changed->state == XR_SESSION_STATE_EXITING ||
+                           changed->state == XR_SESSION_STATE_LOSS_PENDING) {
+                    // Exiting: the user quit. Loss pending: the runtime is going away; an
+                    // app could try to make a new instance and session, this one just quits.
+                    mSessionRunning_ = false;
+                    mApplicationRunning_ = false;
+                }
+                mSessionState_ = changed->state;
+                break;
+            }
+            default:
+                break;
         }
-        for (auto &imageView: depthSwapchainInfo.imageViews) {
-            mpGraphicsContext_->DestroyImageView(imageView);
-        }
-
-        // Free the Swapchain Image Data.
-        mpGraphicsContext_->FreeSwapchainImageData(colorSwapchainInfo.swapchain);
-        mpGraphicsContext_->FreeSwapchainImageData(depthSwapchainInfo.swapchain);
-
-        // Destroy the swapchains.
-        OPENXR_CHECK(xrDestroySwapchain(colorSwapchainInfo.swapchain), "Failed to destroy Color Swapchain");
-        OPENXR_CHECK(xrDestroySwapchain(depthSwapchainInfo.swapchain), "Failed to destroy Depth Swapchain");
+        eventData = {XR_TYPE_EVENT_DATA_BUFFER};
     }
 }
 

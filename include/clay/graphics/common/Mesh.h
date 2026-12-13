@@ -14,7 +14,10 @@
 
 namespace clay {
 
-// TODO template with vertex type?
+// Static geometry with the engine's one general vertex layout (Mesh::Vertex). Not a
+// template over the vertex type: materials, the render system's batching and culling, and
+// the resource pools all rely on there being a single Mesh type. Geometry that needs other
+// vertex data has its own class (AnimatedMesh for skinning, Font for glyph quads).
 class Mesh {
 public:
     struct Vertex {
@@ -53,7 +56,8 @@ public:
     
     ~Mesh();
 
-    void bindMesh(vk::CommandBuffer cmdBuffer);
+    // Binds the vertex and index buffers.
+    void bind(vk::CommandBuffer cmdBuffer);
 
     vk::Buffer getVertexBuffer() const;
 

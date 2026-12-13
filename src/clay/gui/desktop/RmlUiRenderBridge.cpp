@@ -588,6 +588,7 @@ public:
     // A path that is already absolute (C:/..., /...) is used as it is, not joined to the document's.
     void JoinPath(Rml::String& out, const Rml::String& documentPath, const Rml::String& path) override {
         if (path.rfind("dyn:", 0) == 0) { out = path; return; }   // an app-filled image, not a file
+        if (path.rfind("res:", 0) == 0) { out = path.substr(4); return; }  // resource-root relative (resourcePath)
         if ((path.size() > 1 && path[1] == ':') || (!path.empty() && (path[0] == '/' || path[0] == '\\'))) { out = path; return; }
         Rml::SystemInterface::JoinPath(out, documentPath, path);
     }
@@ -660,7 +661,9 @@ std::string gPressedButton;   // id of the <button> the left mouse button went d
 std::string slashes(std::string s) { std::replace(s.begin(), s.end(), '\\', '/'); return s; }
 std::string resourcePath(const char* relative) {
     const std::string r = relative ? relative : "";
-    return gResourceRoot.empty() ? r : gResourceRoot + "/" + r;  // Android: asset paths are relative
+    // Android: asset paths are relative to the APK root, so mark them for JoinPath to keep as
+    // they are (otherwise RmlUi joins them to the document's folder: ui/textures/...).
+    return gResourceRoot.empty() ? "res:" + r : gResourceRoot + "/" + r;
 }
 
 Rml::Element* find(const char* id) {

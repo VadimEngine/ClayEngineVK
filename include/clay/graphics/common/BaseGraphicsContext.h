@@ -36,7 +36,14 @@ public:
         vk::DeviceMemory& imageMemory
     );
 
+    // Uploads pixels into mip 0 of an image through a staging buffer; the image is left in
+    // eTransferDstOptimal (generate mips or transition it to be sampled next).
     void populateImage(vk::Image image, utils::ImageData& imageData);
+
+    // The same for raw tightly-packed pixels of any format (e.g. one byte per pixel for
+    // vk::Format::eR8Unorm glyph bitmaps). `format` is the image's format.
+    void populateImage(vk::Image image, const void* pixels, vk::DeviceSize byteSize,
+                       uint32_t width, uint32_t height, vk::Format format = vk::Format::eR8G8B8A8Unorm);
 
     vk::ImageView createImageView(vk::Image image, vk::Format format, vk::ImageAspectFlags aspectFlags, uint32_t mipLevels);
 

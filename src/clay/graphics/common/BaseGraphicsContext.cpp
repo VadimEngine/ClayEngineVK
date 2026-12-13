@@ -1,4 +1,5 @@
 // standard lib
+#include <cstring>
 #include <stdexcept>
 // class
 #include "clay/graphics/common/BaseGraphicsContext.h"
@@ -8,36 +9,33 @@ namespace clay {
 BaseGraphicsContext::~BaseGraphicsContext() {}
 
 void BaseGraphicsContext::populateImage(vk::Image image, utils::ImageData& imageData) {
+    populateImage(
+        image,
+        imageData.pixels.get(),
+        static_cast<vk::DeviceSize>(imageData.width) * imageData.height * imageData.channels,
+        static_cast<uint32_t>(imageData.width),
+        static_cast<uint32_t>(imageData.height)
+    );
+}
+
+void BaseGraphicsContext::populateImage(vk::Image image, const void* pixels, vk::DeviceSize byteSize,
+                                        uint32_t width, uint32_t height, vk::Format format) {
     vk::Buffer stagingBuffer;
     vk::DeviceMemory stagingBufferMemory;
     createBuffer(
-        imageData.width * imageData.height * imageData.channels,
+        byteSize,
         vk::BufferUsageFlagBits::eTransferSrc,
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
         stagingBuffer,
         stagingBufferMemory
     );
 
-    vk::DeviceSize imageSize = imageData.width * imageData.height * imageData.channels;
-
-    void* data = mDevice_.mapMemory(stagingBufferMemory, 0, imageSize);
-    memcpy(data, imageData.pixels.get(), static_cast<size_t>(imageSize));
+    void* data = mDevice_.mapMemory(stagingBufferMemory, 0, byteSize);
+    memcpy(data, pixels, static_cast<size_t>(byteSize));
     mDevice_.unmapMemory(stagingBufferMemory);
 
-    transitionImageLayout(
-        image,
-        vk::Format::eR8G8B8A8Sint,// TODO this should be a parameter
-        vk::ImageLayout::eUndefined,
-        vk::ImageLayout::eTransferDstOptimal,
-        1
-    );
-
-    copyBufferToImage(
-        stagingBuffer,
-        image,
-        static_cast<uint32_t>(imageData.width),
-        static_cast<uint32_t>(imageData.height)
-    );
+    transitionImageLayout(image, format, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, 1);
+    copyBufferToImage(stagingBuffer, image, width, height);
 
     mDevice_.destroyBuffer(stagingBuffer, nullptr);
     mDevice_.freeMemory(stagingBufferMemory, nullptr);

@@ -65,6 +65,15 @@ public:
     template<typename T>
     clay::Handle<T> loadResource(const std::vector<std::string>& resourcePaths, const std::string& resourceName);
 
+    // Loads a model file (OBJ, or anything else assimp reads) as a Model drawn with
+    // `material`. Each of its submeshes (one per object x material in the file) becomes a
+    // Mesh resource named "<name>/<index>" and an element of the model. If outMaterialNames
+    // is given it receives the file's material name of each element, in order, so the caller
+    // can give elements their own materials (Model::setElementMaterial).
+    clay::Handle<Model> loadModel(const std::string& path, const std::string& name,
+                                  clay::Handle<Material> material,
+                                  std::vector<std::string>* outMaterialNames = nullptr);
+
     template<typename T>
     auto addResource(T&& resource, const std::string& resourceName) -> clay::Handle<std::remove_reference_t<T>>; 
 

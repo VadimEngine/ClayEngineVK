@@ -190,23 +190,27 @@ Audio::Audio(const utils::FileData& fileData) {
 // move constructor
 Audio::Audio(Audio&& other) {
     mId_ = other.mId_;
-    // todo confirm this does not conflict with alDeleteBuffers
+    // 0 is "no buffer": the moved-from object's destructor then deletes nothing.
     other.mId_ = 0;
 }
 
 // move assignment
 Audio& Audio::operator=(Audio&& other) noexcept {
     if (this != &other) {
+        // The buffer this object held would otherwise leak.
+        if (mId_ != 0) {
+            alDeleteBuffers(1, &mId_);
+        }
         mId_ = other.mId_;
-
-        // todo confirm this does not conflict with alDeleteBuffers
         other.mId_ = 0;
     }
     return *this;
 }
 
 Audio::~Audio() {
-    alDeleteBuffers(1, &mId_);
+    if (mId_ != 0) {
+        alDeleteBuffers(1, &mId_);
+    }
 }
 
 int Audio::getId() {

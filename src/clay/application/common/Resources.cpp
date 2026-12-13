@@ -1,4 +1,5 @@
 // class
+#include "clay/utils/common/Logger.h"
 #include "clay/application/common/Resources.h"
 
 #define INSTANTIATE_RESOURCE_POOL(Type)                                         \
@@ -58,12 +59,21 @@ clay::Handle<T> Resources::ResourcePool<T>::loadResource(const std::vector<std::
         utils::FileData loadedFile = loadFileToMemory(resourcePaths[0]);
         std::vector<clay::Mesh> loadedMeshes;
         Mesh::parseObjFile(mGraphicsContext_, loadedFile, loadedMeshes);
-        // TODO confirm there is only 1 mesh here // TODO mesh clean up seems wrong. There is delete happening due to the std::vector<clay::Mesh> being passed?
+        // A Mesh resource is one mesh: a file holding several (one per object x material)
+        // is a model - load it with Resources::loadModel. The first is moved into the pool;
+        // the vector then destroys only moved-from (empty) meshes and the unused rest.
+        if (loadedMeshes.empty()) {
+            throw std::runtime_error("No mesh in file: " + resourcePaths[0]);
+        }
+        if (loadedMeshes.size() > 1) {
+            LOG_W("%s holds %zu meshes; only the first is loaded as '%s' (use Resources::loadModel for all)",
+                  resourcePaths[0].c_str(), loadedMeshes.size(), resourceName.c_str());
+        }
         return add(std::move(loadedMeshes[0]), resourceName);
     } else if constexpr(std::is_same_v<T, vk::Sampler>) {
         throw std::runtime_error("Load not implemented for vk::Sampler");
     } else if constexpr(std::is_same_v<T, Model>) {
-        throw std::runtime_error("Load not implemented for Model");
+        throw std::runtime_error("A Model needs a material: load it with Resources::loadModel");
     } else if constexpr(std::is_same_v<T, Texture>) {
         throw std::runtime_error("Load not implemented for Texture");
     } else if constexpr(std::is_same_v<T, PipelineResource>) {
@@ -173,7 +183,7 @@ clay::Handle<T> Resources::loadResource(const std::vector<std::string>& resource
     } else if constexpr(std::is_same_v<T, vk::Sampler>) {
         throw std::runtime_error("Load not implemented for vk::Sampler");
     } else if constexpr(std::is_same_v<T, Model>) {
-        throw std::runtime_error("Load not implemented for Model");
+        throw std::runtime_error("A Model needs a material: load it with Resources::loadModel");
     } else if constexpr(std::is_same_v<T, Texture>) {
         throw std::runtime_error("Load not implemented for Texture");
     } else if constexpr(std::is_same_v<T, PipelineResource>) {
@@ -305,6 +315,28 @@ void Resources::release(Handle<T> handle) {
     } else {
         throw std::runtime_error(std::string("release: unsupported resource type: ") + typeid(T).name());
     }
+}
+
+clay::Handle<Model> Resources::loadModel(const std::string& path, const std::string& name,
+                                         clay::Handle<Material> material,
+                                         std::vector<std::string>* outMaterialNames) {
+    utils::FileData file = loadFileToMemory(path);
+    std::vector<Mesh> meshes;
+    std::vector<std::string> materialNames;
+    Mesh::parseObjFile(mGraphicsContext_, file, meshes, &materialNames);
+    if (meshes.empty()) {
+        throw std::runtime_error("No mesh in model file: " + path);
+    }
+
+    Model model;
+    for (size_t i = 0; i < meshes.size(); ++i) {
+        const clay::Handle<Mesh> mesh = mMeshesPool_.add(std::move(meshes[i]), name + "/" + std::to_string(i));
+        model.addElement({mesh, material, glm::mat4(1.0f)});
+    }
+    if (outMaterialNames != nullptr) {
+        *outMaterialNames = std::move(materialNames);
+    }
+    return mModelsPool_.add(std::move(model), name);
 }
 
 void Resources::releaseAll() {

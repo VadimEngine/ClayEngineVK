@@ -1,47 +1,43 @@
 #ifdef CLAY_PLATFORM_XR
-
-//clay
-#include "clay/utils/common/Logger.h"
-#include "clay/gui/xr/ImGuiComponentXR.h"
-#include "clay/gui/xr/UiComponentXR.h"
-#include <algorithm>
-#include <chrono>
-#include <array>
-#include <cmath>
 // class
 #include "clay/application/xr/AppXR.h"
-// third party
-#include <android/asset_manager.h>
-#include <android/bitmap.h>
-#include <android/imagedecoder.h>
+// standard lib
+#include <algorithm>
+#include <array>
+#include <chrono>
+// clay
+#include "clay/application/common/Resources.h"
+#include "clay/gui/xr/ImGuiComponentXR.h"
+#include "clay/gui/xr/UiComponentXR.h"
+#include "clay/utils/android/AndroidAssets.h"
+#include "clay/utils/common/Logger.h"
 
 namespace clay {
 
 AppXR::AppXR(XRSystem* xrSystem)
     : BaseApp(xrSystem->mpGraphicsContext_) {
     mXRSystem_ = xrSystem;
+    // Files come from the APK's assets unless the app sets another loader.
+    Resources::setFileLoader([this](const std::string& path) { return loadFileToMemory(path); });
 }
 
 void AppXR::initialize() {}
 
 void AppXR::Run() {
     mInputHandler_.initialize(
-        mXRSystem_->m_xrInstance, mXRSystem_->m_session, mXRSystem_->m_localSpace, mXRSystem_->mHeadSpace_
+        mXRSystem_->getInstance(), mXRSystem_->getSession(), mXRSystem_->getLocalSpace(), mXRSystem_->getHeadSpace()
     );
+    mXRSystem_->onInteractionProfileChanged = [this] { mInputHandler_.recordCurrentBindings(); };
 
     InitImguiRender();
     ImGuiComponentXR::gGraphicsContext_ = mpGraphicsContext_.get();
-    ImGuiComponentXR::initialize(mXRSystem_->mAndroidAppState_.nativeWindow);
+    ImGuiComponentXR::initialize(mXRSystem_->getLifecycle().getWindow());
     CreateResources();
 
     bool wasActive = false;
-    while (mXRSystem_->m_applicationRunning) {
-        mXRSystem_->PollSystemEvents();
-        mXRSystem_->PollEvents();
-        // Render only while the session runs AND the activity is resumed. While the activity
-        // is paused the runtime makes xrWaitFrame return at once, so rendering then would
-        // spin the CPU/GPU flat out for frames nobody sees.
-        const bool active = mXRSystem_->m_sessionRunning && mXRSystem_->mAndroidAppState_.resumed;
+    while (mXRSystem_->isApplicationRunning()) {
+        mXRSystem_->pollEvents();
+        const bool active = mXRSystem_->isApplicationRunning() && mXRSystem_->shouldRender();
         if (active != wasActive) {
             wasActive = active;
             onSessionRunningChanged(active);
@@ -50,10 +46,15 @@ void AppXR::Run() {
             RenderFrame();
         }
     }
+    mXRSystem_->onInteractionProfileChanged = nullptr;
+
+    // The app is quitting: release OpenXR (session, swapchains, instance) while the Vulkan
+    // device they were made on is still alive.
+    mXRSystem_->finalize();
 }
 
 AAssetManager* AppXR::getAssetManager() {
-    return mXRSystem_->mpAndroidApp_->activity->assetManager;
+    return mXRSystem_->getLifecycle().getAssetManager();
 }
 
 void AppXR::setScene(BaseScene* newScene) {
@@ -64,133 +65,72 @@ InputHandlerXR& AppXR::getInputHandler() {
     return mInputHandler_;
 }
 
-utils::FileData AppXR::loadFileToMemory_XR(const std::string &filePath) {
-    auto *assetManager = getAssetManager();
-    AAsset *asset = AAssetManager_open(assetManager, filePath.c_str(), AASSET_MODE_BUFFER);
-    if (!asset) {
-        throw std::runtime_error("Failed to open asset: " + std::string(filePath));
-    }
-    size_t fileSize = AAsset_getLength(asset);
-
-    auto buffer = std::make_unique<unsigned char[]>(fileSize);
-    AAsset_read(asset, buffer.get(), fileSize);
-    AAsset_close(asset);
-
-    return {std::move(buffer), static_cast<std::size_t>(fileSize)};
+utils::FileData AppXR::loadFileToMemory(const std::filesystem::path& filePath) {
+    return android::loadAssetFile(getAssetManager(), filePath);
 }
 
-utils::ImageData AppXR::loadImageFileToMemory_XR(const std::string &filePath) {
-    auto *assetManager = getAssetManager();
-    AAsset *asset = AAssetManager_open(assetManager, filePath.c_str(), AASSET_MODE_STREAMING);
-
-    if (!asset) {
-        throw std::runtime_error("Failed to open asset file: " + std::string(filePath));
-    }
-
-    AImageDecoder *decoder = nullptr;
-    int result = AImageDecoder_createFromAAsset(asset, &decoder);
-    if (result != ANDROID_IMAGE_DECODER_SUCCESS) {
-        AAsset_close(asset);
-        throw std::runtime_error("Failed to create image decoder for file: " + filePath);
-    }
-
-    utils::ImageData imageData{};
-
-    const AImageDecoderHeaderInfo *info = AImageDecoder_getHeaderInfo(decoder);
-    imageData.width = AImageDecoderHeaderInfo_getWidth(info);
-    imageData.height = AImageDecoderHeaderInfo_getHeight(info);
-
-    if ((AndroidBitmapFormat) AImageDecoderHeaderInfo_getAndroidBitmapFormat(info) ==
-        AndroidBitmapFormat::ANDROID_BITMAP_FORMAT_RGBA_8888) {
-        imageData.channels = 4;
-    } else {
-        throw std::runtime_error("Unsupported Image format: " + filePath);
-    }
-
-    const size_t stride = AImageDecoder_getMinimumStride(decoder);
-    const size_t size = imageData.height * stride;
-
-    imageData.pixels = std::make_unique<unsigned char[]>(size);
-
-    result = AImageDecoder_decodeImage(decoder, imageData.pixels.get(), stride, size);
-    if (result != ANDROID_IMAGE_DECODER_SUCCESS) {
-        AImageDecoder_delete(decoder);
-        AAsset_close(asset);
-        throw std::runtime_error("Failed to decode image from asset.");
-    }
-
-    // Cleanup
-    AImageDecoder_delete(decoder);
-    AAsset_close(asset);
-
-    return imageData;
+utils::ImageData AppXR::loadImageFileToMemory(const std::filesystem::path& filePath) {
+    return android::loadAssetImage(getAssetManager(), filePath);
 }
 
 void AppXR::CreateResources() {}
 
 void AppXR::RenderFrame() {
-    // Get the XrFrameState for timing and rendering info.
+    const XrSession session = mXRSystem_->getSession();
+
+    // Wait for the runtime's go (this paces the app to the display) and get the time the
+    // frame will be shown, which everything in it is predicted for.
     XrFrameState frameState{XR_TYPE_FRAME_STATE};
     XrFrameWaitInfo frameWaitInfo{XR_TYPE_FRAME_WAIT_INFO};
-    xrWaitFrame(mXRSystem_->m_session, &frameWaitInfo, &frameState);
+    if (XR_FAILED(xrWaitFrame(session, &frameWaitInfo, &frameState))) {
+        return; // e.g. the session was lost: the next pollEvents() deals with it
+    }
 
-    // Tell the OpenXR compositor that the application is beginning the frame.
     XrFrameBeginInfo frameBeginInfo{XR_TYPE_FRAME_BEGIN_INFO};
-    xrBeginFrame(mXRSystem_->m_session, &frameBeginInfo);
+    if (XR_FAILED(xrBeginFrame(session, &frameBeginInfo))) {
+        return;
+    }
 
-    // Variables for rendering and layer composition.
-    bool rendered;
     XRSystem::RenderLayerInfo renderLayerInfo;
     renderLayerInfo.predictedDisplayTime = frameState.predictedDisplayTime;
 
-    // Check that the session is active and that we should render.
-    bool sessionActive = (mXRSystem_->m_sessionState == XR_SESSION_STATE_SYNCHRONIZED ||
-                          mXRSystem_->m_sessionState == XR_SESSION_STATE_VISIBLE ||
-                          mXRSystem_->m_sessionState == XR_SESSION_STATE_FOCUSED);
-    if (sessionActive && frameState.shouldRender) {
+    // Render only if the session shows frames and the runtime wants one; a begun frame must
+    // still be ended, with no layers.
+    if (mXRSystem_->isSessionActive() && frameState.shouldRender && !mScenes_.empty()) {
         mInputHandler_.pollActions(frameState.predictedDisplayTime);
-        // Render the stereo image and associate one of swapchain images with the XrCompositionLayerProjection structure.
-        rendered = RenderLayer(renderLayerInfo);
-        if (rendered) {
-            renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader *>(&renderLayerInfo.layerProjection));
+        if (RenderLayer(renderLayerInfo)) {
+            renderLayerInfo.layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&renderLayerInfo.layerProjection));
         }
     }
 
-    // Tell OpenXR that we are finished with this frame; specifying its display time, environment blending and layers.
     XrFrameEndInfo frameEndInfo{XR_TYPE_FRAME_END_INFO};
     frameEndInfo.displayTime = frameState.predictedDisplayTime;
-    frameEndInfo.environmentBlendMode = mXRSystem_->m_environmentBlendMode;
+    frameEndInfo.environmentBlendMode = mXRSystem_->getEnvironmentBlendMode();
     frameEndInfo.layerCount = static_cast<uint32_t>(renderLayerInfo.layers.size());
     frameEndInfo.layers = renderLayerInfo.layers.data();
-    xrEndFrame(mXRSystem_->m_session, &frameEndInfo);
+    xrEndFrame(session, &frameEndInfo);
 }
 
 bool AppXR::RenderLayer(XRSystem::RenderLayerInfo &renderLayerInfo) {
-    // Locate the views from the view configuration within the (reference) space at the display time.
-    std::vector <XrView> views(mXRSystem_->m_viewConfigurationViews.size(), {XR_TYPE_VIEW});
+    // Where the eyes will be at the display time, in the play space.
+    std::vector<XrView> views(mXRSystem_->getViewCount(), {XR_TYPE_VIEW});
 
-    XrViewState viewState{XR_TYPE_VIEW_STATE};  // Will contain information on whether the position and/or orientation is valid and/or tracked.
+    XrViewState viewState{XR_TYPE_VIEW_STATE};
     XrViewLocateInfo viewLocateInfo{XR_TYPE_VIEW_LOCATE_INFO};
-    viewLocateInfo.viewConfigurationType = mXRSystem_->m_viewConfiguration;
+    viewLocateInfo.viewConfigurationType = mXRSystem_->getViewConfiguration();
     viewLocateInfo.displayTime = renderLayerInfo.predictedDisplayTime;
-    viewLocateInfo.space = mXRSystem_->m_localSpace;
+    viewLocateInfo.space = mXRSystem_->getLocalSpace();
     uint32_t viewCount = 0;
-    XrResult result = xrLocateViews(
-        mXRSystem_->m_session,
+    const XrResult result = xrLocateViews(
+        mXRSystem_->getSession(),
         &viewLocateInfo,
         &viewState,
         static_cast<uint32_t>(views.size()), &viewCount, views.data()
     );
     if (result != XR_SUCCESS) {
-        XR_TUT_LOG("Failed to locate Views.");
+        LOG_W("OpenXR: failed to locate the views (%s)", xr::resultString(result));
         return false;
     }
-
-    // Resize the layer projection views to match the view count. The layer projection views are used in the layer projection.
-    renderLayerInfo.layerProjectionViews.resize(
-        viewCount,
-        {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}
-    );
 
     GraphicsContextXR& gfx = *mXRSystem_->mpGraphicsContext_;
 
@@ -230,20 +170,20 @@ bool AppXR::RenderLayer(XRSystem::RenderLayerInfo &renderLayerInfo) {
     mScenes_.front()->renderShadowPass(cmd);
 
     // --- Scene: both eyes in one multiview pass -------------------------------------------
-    // One layered swapchain (layer i = view i); see XRSystem::CreateSwapchains.
-    XRSystem::SwapchainInfo &colorSwapchainInfo = mXRSystem_->m_colorSwapchainInfos[0];
-    XRSystem::SwapchainInfo &depthSwapchainInfo = mXRSystem_->m_depthSwapchainInfos[0];
+    // One layered swapchain (layer i = view i); see XRSystem::createSwapchain.
+    const XRSystem::SwapchainInfo& colorSwapchain = mXRSystem_->getColorSwapchain();
+    const XRSystem::SwapchainInfo& depthSwapchain = mXRSystem_->getDepthSwapchain();
 
     uint32_t colorImageIndex = 0;
     uint32_t depthImageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    xrAcquireSwapchainImage(colorSwapchainInfo.swapchain, &acquireInfo, &colorImageIndex);
-    xrAcquireSwapchainImage(depthSwapchainInfo.swapchain, &acquireInfo, &depthImageIndex);
+    xrAcquireSwapchainImage(colorSwapchain.swapchain, &acquireInfo, &colorImageIndex);
+    xrAcquireSwapchainImage(depthSwapchain.swapchain, &acquireInfo, &depthImageIndex);
 
     XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     waitInfo.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(colorSwapchainInfo.swapchain, &waitInfo);
-    xrWaitSwapchainImage(depthSwapchainInfo.swapchain, &waitInfo);
+    xrWaitSwapchainImage(colorSwapchain.swapchain, &waitInfo);
+    xrWaitSwapchainImage(depthSwapchain.swapchain, &waitInfo);
 
     const uint32_t width = mXRSystem_->mEyeWidth_;
     const uint32_t height = mXRSystem_->mEyeHeight_;
@@ -253,16 +193,15 @@ bool AppXR::RenderLayer(XRSystem::RenderLayerInfo &renderLayerInfo) {
     GraphicsContextXR::StereoCamera worldLockedUniform{};
     GraphicsContextXR::StereoCamera headLockedUniform{};
     const uint32_t stereoViews = std::min<uint32_t>(viewCount, 2);
+    renderLayerInfo.layerProjectionViews.assign(stereoViews, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
     for (uint32_t i = 0; i < stereoViews; i++) {
-        renderLayerInfo.layerProjectionViews[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
-        renderLayerInfo.layerProjectionViews[i].pose = views[i].pose;
-        renderLayerInfo.layerProjectionViews[i].fov = views[i].fov;
-        renderLayerInfo.layerProjectionViews[i].subImage.swapchain = colorSwapchainInfo.swapchain;
-        renderLayerInfo.layerProjectionViews[i].subImage.imageRect.offset.x = 0;
-        renderLayerInfo.layerProjectionViews[i].subImage.imageRect.offset.y = 0;
-        renderLayerInfo.layerProjectionViews[i].subImage.imageRect.extent.width = static_cast<int32_t>(width);
-        renderLayerInfo.layerProjectionViews[i].subImage.imageRect.extent.height = static_cast<int32_t>(height);
-        renderLayerInfo.layerProjectionViews[i].subImage.imageArrayIndex = i; // this eye's layer
+        XrCompositionLayerProjectionView& projectionView = renderLayerInfo.layerProjectionViews[i];
+        projectionView.pose = views[i].pose;
+        projectionView.fov = views[i].fov;
+        projectionView.subImage.swapchain = colorSwapchain.swapchain;
+        projectionView.subImage.imageRect.offset = {0, 0};
+        projectionView.subImage.imageRect.extent = {static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        projectionView.subImage.imageArrayIndex = i; // this eye's layer
 
         const glm::mat4 proj = utils::computeProjectionMatrix(views[i].fov, pCamera->getNear(), pCamera->getFar());
         worldLockedUniform.view[i] = utils::computeWorldLockViewMatrix(
@@ -282,18 +221,12 @@ bool AppXR::RenderLayer(XRSystem::RenderLayerInfo &renderLayerInfo) {
 
     // VR: a background color. AR (passthrough blend): black.
     const std::array<float, 4> clearColor =
-        (mXRSystem_->m_environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+        (mXRSystem_->getEnvironmentBlendMode() == XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
             ? std::array<float, 4>{0.17f, 0.17f, 0.17f, 1.0f}
             : std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f};
 
-    VkImageView colorView = colorSwapchainInfo.imageViews[colorImageIndex];
-    gfx.SetRenderAttachments(&colorView, 1, depthSwapchainInfo.imageViews[depthImageIndex],
-                             width, height, clearColor, 1.0f);
-
-    clay::GraphicsContextXR::Viewport viewport = {0.0f, 0.0f, (float) width, (float) height, 0.0f, 1.0f};
-    clay::GraphicsContextXR::Rect2D scissor = {{(int32_t) 0, (int32_t) 0}, {width, height}};
-    gfx.SetViewports(&viewport, 1);
-    gfx.SetScissors(&scissor, 1);
+    gfx.BeginMainRenderPass(colorSwapchain.imageViews[colorImageIndex], depthSwapchain.imageViews[depthImageIndex],
+                            width, height, clearColor, 1.0f);
 
     mScenes_.front()->render(cmd);
 
@@ -301,15 +234,14 @@ bool AppXR::RenderLayer(XRSystem::RenderLayerInfo &renderLayerInfo) {
     // after our submission on the same queue.
     gfx.EndRendering();
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    xrReleaseSwapchainImage(colorSwapchainInfo.swapchain, &releaseInfo);
-    xrReleaseSwapchainImage(depthSwapchainInfo.swapchain, &releaseInfo);
+    xrReleaseSwapchainImage(colorSwapchain.swapchain, &releaseInfo);
+    xrReleaseSwapchainImage(depthSwapchain.swapchain, &releaseInfo);
 
-    // Fill out the XrCompositionLayerProjection structure for usage with xrEndFrame().
-    renderLayerInfo.layerProjectionViews.resize(stereoViews);
+    // The projection layer xrEndFrame() shows.
     renderLayerInfo.layerProjection.layerFlags =
         XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
         XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT;
-    renderLayerInfo.layerProjection.space = mXRSystem_->m_localSpace;
+    renderLayerInfo.layerProjection.space = mXRSystem_->getLocalSpace();
     renderLayerInfo.layerProjection.viewCount = static_cast<uint32_t>(renderLayerInfo.layerProjectionViews.size());
     renderLayerInfo.layerProjection.views = renderLayerInfo.layerProjectionViews.data();
 

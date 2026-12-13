@@ -1,5 +1,6 @@
 #ifdef CLAY_PLATFORM_DESKTOP
 
+#include <algorithm>
 #include <stdexcept>
 // class
 #include "clay/gui/desktop/Window.h"
@@ -151,6 +152,43 @@ GLFWwindow* Window::getGLFWWindow() const {
 
 bool Window::isRunning() const {
     return !glfwWindowShouldClose(mpGLFWWindow_);
+}
+
+bool Window::isFullscreen() const {
+    return glfwGetWindowMonitor(mpGLFWWindow_) != nullptr;
+}
+
+void Window::setFullscreen(bool fullscreen) {
+    if (fullscreen == isFullscreen()) return;
+    if (!fullscreen) {
+        glfwSetWindowMonitor(mpGLFWWindow_, nullptr, mWindowedX_, mWindowedY_, mWindowedWidth_, mWindowedHeight_, GLFW_DONT_CARE);
+        return;
+    }
+    glfwGetWindowPos(mpGLFWWindow_, &mWindowedX_, &mWindowedY_);
+    glfwGetWindowSize(mpGLFWWindow_, &mWindowedWidth_, &mWindowedHeight_);
+
+    // The monitor most of the window is on (the primary one if it is on none).
+    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    int count = 0;
+    GLFWmonitor** monitors = glfwGetMonitors(&count);
+    long long best = 0;
+    for (int i = 0; i < count; ++i) {
+        const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
+        if (!mode) continue;
+        int mx = 0, my = 0;
+        glfwGetMonitorPos(monitors[i], &mx, &my);
+        const long long w = std::min(mWindowedX_ + mWindowedWidth_, mx + mode->width) - std::max(mWindowedX_, mx);
+        const long long h = std::min(mWindowedY_ + mWindowedHeight_, my + mode->height) - std::max(mWindowedY_, my);
+        if (w > 0 && h > 0 && w * h > best) {
+            best = w * h;
+            monitor = monitors[i];
+        }
+    }
+    if (!monitor) return;
+    // The monitor's own mode: nothing about the display changes, the window just covers it.
+    const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+    if (!mode) return;
+    glfwSetWindowMonitor(mpGLFWWindow_, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
 }
 
 vk::SurfaceKHR Window::createSurface(vk::Instance& instance) {
